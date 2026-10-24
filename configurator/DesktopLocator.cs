@@ -104,12 +104,28 @@ internal static class DesktopLocator
         var appDirectory = Directory.GetParent(executable);
         var packageDirectory = appDirectory?.Parent;
         if (packageDirectory is null || !WindowsAppsRoots().Any(root => IsUnder(packageDirectory.FullName, root))) return;
-        var parts = packageDirectory.Name.Split('_');
-        if (parts.Length != 4 || !parts[0].Equals("OpenAI.Codex", StringComparison.OrdinalIgnoreCase) ||
-            !parts[2].Equals("x64", StringComparison.OrdinalIgnoreCase) || parts[3] != "2p2nqsd0c76g0" ||
-            !Version.TryParse(parts[1], out var version)) return;
+        if (!TryParsePackageDirectoryName(packageDirectory.Name, out var version)) return;
         if (!candidates.Any(candidate => candidate.Path.Equals(executable, StringComparison.OrdinalIgnoreCase)))
             candidates.Add((version, executable));
+    }
+
+    private static bool TryParsePackageDirectoryName(string name, out Version version)
+    {
+        version = new Version();
+        const string prefix = "OpenAI.Codex_";
+        const string publisherSuffix = "__2p2nqsd0c76g0";
+        if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+            !name.EndsWith(publisherSuffix, StringComparison.OrdinalIgnoreCase)) return false;
+
+        var payload = name.Substring(prefix.Length, name.Length - prefix.Length - publisherSuffix.Length);
+        var architectureSeparator = payload.LastIndexOf('_');
+        if (architectureSeparator <= 0 || architectureSeparator == payload.Length - 1) return false;
+        var versionText = payload.Substring(0, architectureSeparator);
+        var architecture = payload.Substring(architectureSeparator + 1);
+        if (!architecture.Equals("x64", StringComparison.OrdinalIgnoreCase) ||
+            !Version.TryParse(versionText, out var parsedVersion)) return false;
+        version = parsedVersion;
+        return true;
     }
 
     private static bool IsUnder(string path, string root)
