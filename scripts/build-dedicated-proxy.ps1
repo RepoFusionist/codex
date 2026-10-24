@@ -153,7 +153,18 @@ $env:TEMP = $buildTemporaryDirectory
 $env:TMP = $buildTemporaryDirectory
 $env:RUSTUP_HOME = Join-Path $toolchainRoot 'rustup-clean'
 $env:CARGO_HOME = Join-Path $toolchainRoot 'cargo'
-$rustBin = Join-Path $env:RUSTUP_HOME 'toolchains\1.95.0-x86_64-pc-windows-msvc\bin'
+$rustToolchainFile = Join-Path $repoRoot 'codex-rs\rust-toolchain.toml'
+$rustToolchainText = Get-Content -LiteralPath $rustToolchainFile -Raw -Encoding UTF8
+if ($rustToolchainText -notmatch '(?m)^channel\s*=\s*"(\d+\.\d+\.\d+)"\s*$') {
+    throw 'The project must pin an explicit Rust toolchain version.'
+}
+$rustToolchainVersion = $Matches[1]
+$rustBin = Join-Path $env:RUSTUP_HOME ("toolchains\{0}-x86_64-pc-windows-msvc\bin" -f $rustToolchainVersion)
+foreach ($rustTool in @('cargo.exe', 'rustc.exe')) {
+    if (!(Test-Path -LiteralPath (Join-Path $rustBin $rustTool) -PathType Leaf)) {
+        throw ("Missing project Rust {0} toolchain: {1}" -f $rustToolchainVersion, $rustTool)
+    }
+}
 $env:PATH = $rustBin + ';' + (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
 $env:RUSTC = Join-Path $rustBin 'rustc.exe'
 $env:CARGO_HTTP_MULTIPLEXING = 'false'
@@ -209,7 +220,7 @@ $rustyV8VersionKey = $rustyV8Version.Replace('.', '_')
 $rustyV8Target = 'x86_64-pc-windows-msvc'
 $rustyV8Profile = 'ptrcomp_sandbox_release'
 $rustyV8BaseUrl = "https://github.com/openai/codex/releases/download/rusty-v8-v$rustyV8Version"
-$rustyV8Cache = Join-Path $toolchainRoot 'rusty-v8'
+$rustyV8Cache = Join-Path (Join-Path $toolchainRoot 'rusty-v8') $rustyV8Version
 New-Item -ItemType Directory -Path $rustyV8Cache -Force | Out-Null
 
 function Save-RemoteArtifact {
@@ -284,6 +295,17 @@ if (Test-Path -LiteralPath (Join-Path $localSdk 'um\x64\kernel32.Lib')) {
     $sdkIncludeRoot = Join-Path $localSdk 'Include\10.0.26100.0'
     $sdkIncludes = @('um', 'shared', 'ucrt', 'winrt') | ForEach-Object { Join-Path $sdkIncludeRoot $_ }
     $env:INCLUDE = ($sdkIncludes -join ';') + ';' + $env:INCLUDE
+}
+$hasVolatileAccessLibrary = $false
+foreach ($libraryDirectory in ($env:LIB -split ';')) {
+    if ([string]::IsNullOrWhiteSpace($libraryDirectory)) { continue }
+    if (Test-Path -LiteralPath (Join-Path $libraryDirectory.Trim('"') 'volatileaccessu.lib') -PathType Leaf) {
+        $hasVolatileAccessLibrary = $true
+        break
+    }
+}
+if (!$hasVolatileAccessLibrary) {
+    throw 'Windows SDK volatileaccessu.lib is required. Prepare the workspace SDK with scripts/cache-windows-sdk.cjs.'
 }
 $manifestTool = Get-ChildItem -LiteralPath $localSdk -Recurse -File -Filter 'mt.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($manifestTool) {

@@ -57,7 +57,9 @@ CLI 退出时关闭 Mihomo 并通知管理员转发进程停止；CLI 或桌面�
 
 ## 构建与交付
 
-使用工作区 Rust 1.95.0、VS C++ 工具链和固定的 Mihomo 1.19.32、WinDivert 2.2.2 驱动。工作区入口 `runtime/build-dedicated-runtime-with-progress.ps1` 由 Windows PowerShell 5.1 执行。迭代使用 `-Stage Check`、`-Stage Test`；需要试运行时使用 `-Stage Dev -RuntimeOnly -OutputDirectory 新测试目录`，复用 D 盘固定编译缓存，保留旧产物。正式安装器使用默认 Release 流程；Dev 不生成或覆盖安装器。默认 DesktopOnly 已包含本项目的 `codex-proxy-service.exe` 后台转发服务。只有需要独立 `codex-app-server.exe` 或 `codex-responses-api-proxy.exe` 时才使用 `-FullRuntime`；这两个独立二进制不加入默认桌面安装包。
+当前基于上游稳定版 Codex CLI 0.164.0，使用 `codex-rs/rust-toolchain.toml` 指定的工作区 Rust 1.99.1、VS C++ 工具链和固定的 Mihomo 1.19.32、WinDivert 2.2.2 驱动。构建脚本按该文件选择本地工具链，Rusty V8 缓存按版本存放。工作区入口 `runtime/build-dedicated-runtime-with-progress.ps1` 由 Windows PowerShell 5.1 执行。迭代使用 `-Stage Check`、`-Stage Test`；需要试运行时使用 `-Stage Dev -RuntimeOnly -OutputDirectory 新测试目录`，复用 D 盘固定编译缓存，保留旧产物。正式安装器使用默认 Release 流程；Dev 不生成或覆盖安装器。默认 DesktopOnly 已包含本项目的 `codex-proxy-service.exe` 后台转发服务。只有需要独立 `codex-app-server.exe` 或 `codex-responses-api-proxy.exe` 时才使用 `-FullRuntime`；这两个独立二进制不加入默认桌面安装包。
+
+新版桌面在启动 app-server 前调用 `app-server --print-startup-config --startup-client-info <JSON>`。该入口保留上游的配置、登录和组织网络策略校验，并在读取云配置前建立专用代理路由。它只输出一个 JSON 结果，不初始化聊天历史；专用代理无法建立时输出结构化错误并停止，不改用直连。桌面的“组织设置无法加载”也可能表示所选 CLI 不支持这一启动协议，不能仅凭弹窗判断为节点或账号故障。
 
 交付包含 Codex Apache-2.0、Mihomo GPL-3.0、ProxyBridge MIT 和 WinDivert LGPLv3 许可证，以及相应第三方源码。驱动使用已签名的官方发行文件，构建与运行前校验固定哈希；不会关闭 Windows 驱动签名强制。
 

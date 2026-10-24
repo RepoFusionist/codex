@@ -63,7 +63,7 @@ const table = Array.from({length: 256}, (_, byte) => {
   return byte >>> 0;
 });
 function crc32(data) { let value = 0xffffffff; for (const byte of data) value = table[(value ^ byte) & 255] ^ (value >>> 8); return (value ^ 0xffffffff) >>> 0; }
-const libraries = new Set('kernel32 ntdll userenv ws2_32 dbghelp bcrypt crypt32 secur32 advapi32 shell32 ole32 oleaut32 uuid shlwapi winhttp iphlpapi user32 gdi32 comdlg32 mswsock mpr winmm powrprof version wtsapi32 psapi runtimeobject propsys wbemuuid wintrust winspool netapi32 ntdsapi cryptui setupapi cfgmgr32 comctl32 synchronization windowsapp fwpuclnt msimg32 opengl32 rpcrt4 ktmw32 avrt dwmapi'.split(' ').map(value => value + '.lib'));
+const libraries = new Set('kernel32 ntdll userenv ws2_32 dbghelp bcrypt crypt32 secur32 advapi32 shell32 ole32 oleaut32 uuid shlwapi winhttp iphlpapi user32 gdi32 comdlg32 mswsock mpr winmm powrprof version wtsapi32 psapi runtimeobject propsys wbemuuid wintrust winspool netapi32 ntdsapi cryptui setupapi cfgmgr32 comctl32 synchronization windowsapp fwpuclnt msimg32 opengl32 rpcrt4 ktmw32 avrt dwmapi volatileaccessu'.split(' ').map(value => value + '.lib'));
 
 async function extract(name, size) {
   const version = '10.0.26100.9169';

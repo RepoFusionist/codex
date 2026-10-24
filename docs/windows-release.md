@@ -1,6 +1,6 @@
 # Windows 定制版构建与发布
 
-本分支包含 Rust 运行时、C# 配置器、WebView2 前端、ProxyBridge 原生组件和专用测试源码。`Debug/` 是唯一集中放置本项目调试/回归测试的目录；构建日志、运行状态、用户配置、订阅、节点、令牌、对话记录和 `.workbuddy` 数据不进入 Git。
+本分支包含 Rust 运行时、C# 配置器、WebView2 前端、ProxyBridge 原生组件和专用测试源码。`Debug/` 集中整理本项目的调试/回归测试入口，Rust 和原生组件的模块目录也包含随源码维护的测试输入；构建日志、运行状态、用户配置、订阅、节点、令牌、对话记录和 `.workbuddy` 数据不进入 Git。
 
 ## 目录和交付边界
 
@@ -20,7 +20,7 @@ Git 只保存可审查的源码和测试输入。`CodexProxySetup.exe`、`runtim
 目标环境是 Windows x64。需要：
 
 - Windows PowerShell 5.1（不要用 PowerShell 7 验证构建脚本兼容性）。
-- Rust 1.95.0、Visual Studio C++ 工具链、Windows SDK、.NET 8 SDK 和 Node.js。
+- `codex-rs/rust-toolchain.toml` 指定的 Rust 1.99.1、Visual Studio C++ 工具链、Windows SDK、.NET 8 SDK 和 Node.js。
 - 固定版本的 Mihomo 1.19.32、WinDivert 2.2.2 以及 `rg.exe`。脚本会校验固定 SHA-256；不要用未校验的替代文件。
 - 工作区父目录中的 `.toolchain/` 和 `third-party/` 材料。构建脚本从仓库父目录寻找它们，因此建议保持如下布局：
 
@@ -32,6 +32,8 @@ Git 只保存可审查的源码和测试输入。`CodexProxySetup.exe`、`runtim
 ```
 
 不要把 `.toolchain/`、私有配置或用户目录复制到仓库。缺少固定材料时应先补齐材料，不要把本机路径写进源码。
+
+当前 Windows SDK 材料需要包含 `volatileaccessu.lib`；`scripts/cache-windows-sdk.cjs` 已将它纳入官方 SDK 的提取列表。Rusty V8 缓存按版本分别保存，升级依赖时不会覆盖旧版本缓存。
 
 ## 从新克隆开始
 
