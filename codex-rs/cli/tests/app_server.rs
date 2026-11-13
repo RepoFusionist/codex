@@ -209,6 +209,54 @@ fn app_server_preserves_the_existing_sqlite_logs_symlink() -> Result<()> {
 }
 
 #[test]
+fn print_startup_config_accepts_desktop_client_info_without_starting_history() -> Result<()> {
+    let home = TempDir::new()?;
+    let sqlite = TempDir::new()?;
+    let output = codex_command(home.path())?
+        .env("CODEX_SQLITE_HOME", sqlite.path())
+        .args([
+            "app-server",
+            "--print-startup-config",
+            "--startup-client-info",
+            r#"{"name":"codex_desktop","title":"Codex Desktop","version":"26.1021.3705"}"#,
+        ])
+        .assert()
+        .success();
+    let value: serde_json::Value = serde_json::from_slice(&output.get_output().stdout)?;
+    assert_eq!(value["appServerVersion"], env!("CARGO_PKG_VERSION"));
+    assert!(value["configRequirements"].get("requirements").is_some());
+    assert!(value.get("error").is_none());
+    assert!(!sqlite.path().join("state_5.sqlite").exists());
+    Ok(())
+}
+
+#[test]
+fn print_startup_config_returns_json_when_dedicated_proxy_bootstrap_fails() -> Result<()> {
+    let home = TempDir::new()?;
+    let private = home.path().join("dedicated-proxy");
+    std::fs::create_dir(&private)?;
+    // Invalid local settings fail before any proxy process or network request.
+    std::fs::write(private.join("settings.json"), "invalid-private-settings")?;
+    let output = codex_command(home.path())?
+        .args(["app-server", "--print-startup-config"])
+        .assert()
+        .failure();
+    let value: serde_json::Value = serde_json::from_slice(&output.get_output().stdout)?;
+    assert_eq!(value["error"]["data"]["reason"], "configLoad");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("dedicated proxy unavailable")
+    );
+    assert!(value.get("configRequirements").is_none());
+    assert!(
+        !String::from_utf8_lossy(&output.get_output().stdout).contains("invalid-private-settings")
+    );
+    Ok(())
+}
+
+#[test]
 fn print_startup_config_preserves_project_login_restrictions() -> Result<()> {
     let home = TempDir::new()?;
     let project = TempDir::new()?;

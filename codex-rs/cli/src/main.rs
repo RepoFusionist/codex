@@ -71,6 +71,7 @@ mod mcp_login;
 mod migrate_nfs_db;
 mod migrate_rollouts;
 mod plugin_cmd;
+mod proxy_cmd;
 mod queue_cmd;
 mod remote_control_cmd;
 #[cfg(target_os = "windows")]
@@ -143,6 +144,9 @@ struct MultitoolCli {
 
 #[derive(Debug, clap::Subcommand)]
 enum Subcommand {
+    /// Manage the private subscription used only by Codex service requests.
+    Proxy(proxy_cmd::ProxyCommand),
+
     /// Open the agent command center to browse and switch sessions.
     Agents(AgentsCommand),
 
@@ -795,6 +799,9 @@ fn run_update_action(
     action: UpdateAction,
     cli_executable: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
+    if codex_dedicated_proxy::custom_distribution() {
+        anyhow::bail!("official updates are disabled for the dedicated-proxy distribution");
+    }
     if let UpdateAction::Daemon(source) = action {
         let executable = cli_executable
             .ok_or_else(|| anyhow::anyhow!("Cannot locate the launching Codex CLI"))?;
@@ -1058,6 +1065,17 @@ async fn dispatch_cli(
         subcommand,
     } = config_override_args::try_parse_from(std::env::args_os())
         .unwrap_or_else(|error| error.exit());
+    let uses_official_config = codex_dedicated_proxy::custom_distribution()
+        && !matches!(&subcommand, Some(Subcommand::Proxy(_)));
+    if uses_official_config {
+        if let Some(official_home) = codex_dedicated_proxy::official_codex_home() {
+            // This runs before any config or proxy worker is started. The
+            // internal `proxy` commands are excluded above because protected
+            // service workers may intentionally carry their own environment.
+            unsafe { std::env::set_var("CODEX_HOME", official_home) };
+        }
+        append_official_model_catalog_override(&mut root_config_overrides);
+    }
     // Retain the launch target through TUI exit, even if a launcher changes selection.
     let daemon_cli_executable = arg0_paths
         .codex_self_exe
@@ -1107,7 +1125,54 @@ async fn dispatch_cli(
         handle_app_exit(exit_info, daemon_cli_executable.as_deref())
     };
     let open_agents_overview = matches!(&subcommand, Some(Subcommand::Agents(_)));
+    if codex_dedicated_proxy::custom_distribution()
+        && matches!(
+            &subcommand,
+            Some(Subcommand::AppServer(server))
+                if matches!(&server.subcommand, Some(AppServerSubcommand::Daemon(command))
+                    if matches!(&command.subcommand,
+                        AppServerDaemonSubcommand::Update { .. }
+                        | AppServerDaemonSubcommand::PidUpdateLoop { check_package_ownership: false, .. }))
+        )
+    {
+        anyhow::bail!(
+            "daemon package updates are disabled for the dedicated-proxy distribution; replace the complete custom package"
+        );
+    }
+    let needs_dedicated_proxy = matches!(
+        &subcommand,
+        None | Some(Subcommand::Agents(_))
+            | Some(Subcommand::Exec(_))
+            | Some(Subcommand::Review(_))
+            | Some(Subcommand::Login(_))
+            | Some(Subcommand::Logout(_))
+            | Some(Subcommand::Resume(_))
+            | Some(Subcommand::Fork(_))
+            | Some(Subcommand::Cloud(_))
+    ) || matches!(&subcommand, Some(Subcommand::AppServer(server))
+        if server.subcommand.is_none() && !server.startup_config.print_startup_config);
+    let _proxy_runtime = if needs_dedicated_proxy {
+        match codex_dedicated_proxy::start_service_if_enabled(&find_codex_home()?).await {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                return Err(error.context(
+                    "dedicated proxy could not start; service requests were not sent directly",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    if _proxy_runtime.is_some() {
+        if root_remote.is_some() {
+            anyhow::bail!(
+                "dedicated proxy must be configured on the actual remote app-server; local service proxy cannot route remote model requests"
+            );
+        }
+        interactive.no_daemon = true;
+    }
     match subcommand {
+        Some(Subcommand::Proxy(command)) => proxy_cmd::run(command).await?,
         None | Some(Subcommand::Agents(_)) => {
             prepend_config_flags(
                 &mut interactive.config_overrides,
@@ -1703,6 +1768,11 @@ async fn dispatch_cli(
             print_completion(completion_cli);
         }
         Some(Subcommand::Update) => {
+            if codex_dedicated_proxy::custom_distribution() {
+                anyhow::bail!(
+                    "this is a dedicated-proxy distribution; rebuild or replace the complete custom package instead of installing an official binary"
+                );
+            }
             reject_remote_mode_for_subcommand(
                 root_remote.as_deref(),
                 root_remote_auth_token_env.as_deref(),
@@ -1951,6 +2021,28 @@ async fn dispatch_cli(
     }
 
     Ok(None)
+}
+
+fn append_official_model_catalog_override(root_config_overrides: &mut CliConfigOverrides) {
+    let Some(path) = codex_dedicated_proxy::official_model_catalog_path() else {
+        return;
+    };
+
+    // A direct `-c model_catalog_json=...` remains an explicit debugging
+    // choice. The automatic bridge only supplies the default when the command
+    // line did not already select a catalog.
+    let has_explicit_catalog = root_config_overrides.raw_overrides.iter().any(|raw| {
+        raw.split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "model_catalog_json")
+    });
+    if has_explicit_catalog {
+        return;
+    }
+
+    let value = toml::Value::String(path.to_string_lossy().into_owned());
+    root_config_overrides
+        .raw_overrides
+        .push(format!("model_catalog_json={value}"));
 }
 
 fn profile_v2_for_subcommand<'a>(
@@ -2337,6 +2429,7 @@ fn unsupported_subcommand_name_for_strict_config(
     subcommand: &Option<Subcommand>,
 ) -> Option<&'static str> {
     match subcommand {
+        Some(Subcommand::Proxy(_)) => Some("proxy"),
         None
         | Some(Subcommand::Agents(_))
         | Some(Subcommand::Exec(_))

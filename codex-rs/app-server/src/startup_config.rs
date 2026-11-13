@@ -101,6 +101,17 @@ async fn read_startup_config(
             *suffix = Some(format!("{}; {}", client.name, client.version));
         }
     }
+    // Desktop policy discovery runs before the long-lived app server. Establish
+    // the same dedicated route before loading cloud configuration, and retain it
+    // until the single JSON response is ready. Never retry this bootstrap directly.
+    let codex_home = find_codex_home().map_err(startup_error)?;
+    let _dedicated_proxy_runtime = codex_dedicated_proxy::start_service_if_enabled(&codex_home)
+        .await
+        .map_err(|_| {
+            startup_error(io::Error::other(
+                "dedicated proxy unavailable during startup configuration discovery",
+            ))
+        })?;
     let loader_overrides = crate::loader_overrides_with_test_user_config_file(
         loader_overrides,
         crate::test_user_config_file_from_env(),
@@ -110,7 +121,7 @@ async fn read_startup_config(
         .parse_overrides()
         .map_err(|error| startup_error(io::Error::new(io::ErrorKind::InvalidInput, error)))?;
     let manager = ConfigManager::new(
-        find_codex_home().map_err(startup_error)?.to_path_buf(),
+        codex_home.to_path_buf(),
         overrides,
         loader_overrides,
         strict_config,

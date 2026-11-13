@@ -22,6 +22,7 @@ bytes = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 codex-http-client = { workspace = true }
 codex-process-hardening = { workspace = true }
+codex-dedicated-proxy = { workspace = true }
 ctor = { workspace = true }
 http = { workspace = true }
 libc = { workspace = true }
@@ -29,7 +30,7 @@ reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tiny_http = { workspace = true }
-tokio = { workspace = true, features = ["rt", "time", "net"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "net"] }
 url = { workspace = true }
 zeroize = { workspace = true, features = ["serde"] }
 

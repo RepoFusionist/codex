@@ -2079,6 +2079,7 @@ dependencies = [
  "codex-connectors",
  "codex-core",
  "codex-core-plugins",
+ "codex-dedicated-proxy",
  "codex-diagnostics",
  "codex-exec-server",
  "codex-extension-api",
@@ -2520,6 +2521,7 @@ dependencies = [
  "codex-config",
  "codex-core",
  "codex-core-plugins",
+ "codex-dedicated-proxy",
  "codex-exec",
  "codex-exec-server",
  "codex-exec-server-cli",
@@ -2959,6 +2961,7 @@ dependencies = [
  "codex-connectors",
  "codex-context-fragments",
  "codex-core-plugins",
+ "codex-dedicated-proxy",
  "codex-diagnostics",
  "codex-direct-tool-timing",
  "codex-exec-server",
@@ -3173,6 +3176,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-dedicated-proxy"
+version = "0.167.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures",
+ "rand 0.9.3",
+ "reqwest 0.12.28",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "codex-diagnostics"
 version = "0.0.0"
 dependencies = [
@@ -3258,6 +3281,7 @@ dependencies = [
  "codex-build-info",
  "codex-config",
  "codex-core-plugin-common",
+ "codex-dedicated-proxy",
  "codex-exec-server-protocol",
  "codex-exec-server-test-support",
  "codex-file-system",
@@ -4626,6 +4650,7 @@ dependencies = [
  "clap",
  "codex-http-client",
  "codex-process-hardening",
+ "codex-dedicated-proxy",
  "ctor 0.6.3",
  "http 1.4.0",
  "libc",
@@ -5067,6 +5092,7 @@ dependencies = [
  "codex-connectors",
  "codex-context-fragments",
  "codex-core-plugins",
+ "codex-dedicated-proxy",
  "codex-exec-server",
  "codex-features",
  "codex-feedback",

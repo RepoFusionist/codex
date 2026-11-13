@@ -554,6 +554,17 @@ pub async fn run_main_with_transport_options(
         )
     })?;
     let codex_home = find_codex_home()?;
+    // Keep the private core alive before auth/cloud bootstrap and through server shutdown.
+    // Do not build service clients before the selected proxy/forwarder is ready.
+    let _dedicated_proxy_runtime =
+        match codex_dedicated_proxy::start_service_if_enabled(&codex_home).await {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                return Err(std::io::Error::other(format!(
+                    "dedicated proxy unavailable: {error}"
+                )));
+            }
+        };
     let startup_cwd = std::env::current_dir().ok();
     let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
         arg0_paths.codex_self_exe.clone(),

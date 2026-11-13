@@ -1,81 +1,78 @@
-<p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
-<p align="center">
-  <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
-</p>
-</br>
-If you want Codex in your code editor (VS Code, Cursor, Windsurf), <a href="https://developers.openai.com/codex/ide">install in your IDE.</a>
-</br>If you want the desktop app experience, run <code>codex app</code> or visit <a href="https://chatgpt.com/codex?app-landing-page=true">the Codex App page</a>.
-</br>If you are looking for the <em>cloud-based agent</em> from OpenAI, <strong>Codex Web</strong>, go to <a href="https://chatgpt.com/codex">chatgpt.com/codex</a>.</p>
+# Codex + Mihomo：Windows 专属代理版
 
----
+让 Codex CLI 和官方 ChatGPT Windows 桌面端使用一条独立代理，不改系统代理，也不让其他程序跟着走。
 
-## Quickstart
+这是一个基于 [OpenAI Codex](https://github.com/openai/codex) 的非官方 Windows 分支。它会按需启动内置的 Mihomo，把 Codex 的服务请求交给你选定的节点；如果你还在使用官方 ChatGPT 桌面端，也可以让它共用同一条线路。
 
-### Installing and running Codex CLI
+当前基于上游稳定版 **Codex CLI 0.164.0**，已补齐新版桌面启动时的组织设置读取协议。
 
-Run the following on Mac or Linux to install Codex CLI:
+## 为什么做这个版本
 
-```shell
-curl -fsSL https://chatgpt.com/codex/install.sh | sh
-```
+我只想给 Codex 单独准备一条稳定线路，不想为了它一直开着全局代理或 TUN，也不希望浏览器、终端和其他软件被一起改路由。
 
-Run the following on Windows to install Codex CLI:
+这个分支解决的就是这一个问题。
 
-```shell
-powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
-```
+## 它能做什么
 
-The standalone installers download from `https://releases.openai.com/codex` by default and fall back to GitHub Releases if a metadata or asset download is unavailable. To force GitHub Releases, set `CODEX_INSTALLER_USE_RELEASES_OPENAI_COM` to `false` (`0` and `no` are also accepted):
+- **Codex 专属代理**：模型请求、账户请求和登录刷新使用独立的 Mihomo 会话。
+- **桌面端共用线路**：已登记的官方 `ChatGPT.exe` 可以和 Codex 使用同一个出口。
+- **订阅与单节点导入**：支持兼容的 Mihomo / Clash 配置和受支持的单条分享链接，并保留有效缓存。
+- **图形化配置**：可以新建、搜索、编辑、导入、导出和选择配置，也能查看当前 CLI 出口 IPv4。
+- **尽量少动系统**：不修改系统代理、路由表、DNS 或 TUN；其他程序仍按原来的网络方式连接。
+- **本地端口**：Mihomo 的代理端口和控制端口只监听本机回环地址，并启用认证。
 
-```shell
-curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_INSTALLER_USE_RELEASES_OPENAI_COM=false sh
-```
+配置工具提供 Windows 后台服务和由桌面启动转发两种方式，桌面转发需要 Windows UAC 授权，详细说明见下方使用文档。
+
+## 开始使用
+
+### 用图形界面配置
+
+1. 前往 [Releases](https://github.com/god13913/codex/releases) 下载最新的 `CodexProxySetup.exe`。
+2. 完全退出官方桌面和旧配置工具，再打开新下载的配置工具。
+3. 导入订阅、配置文件或分享链接，选中出口和代理启动方式，点击“保存并配置”。
+4. 按提示完成授权，再重新打开官方桌面。下载或打开新安装包本身不会更新已经安装的运行时。
+
+配置工具不会替换或修改官方 ChatGPT 的安装文件。
+
+### 只用命令行
+
+如果订阅 URL 已经在剪贴板中，可以通过标准输入配置，避免把地址留在命令历史里：
 
 ```powershell
-$env:CODEX_INSTALLER_USE_RELEASES_OPENAI_COM='false'; irm https://chatgpt.com/codex/install.ps1 | iex
+Get-Clipboard | .\codex.exe proxy configure --stdin
+.\codex.exe proxy status
 ```
 
-Codex CLI can also be installed via the following package managers:
+`proxy status` 只显示脱敏后的状态。需要立即更新缓存时，可以运行：
 
-```shell
-# Install using npm
-npm install -g @openai/codex
+```powershell
+.\codex.exe proxy refresh
 ```
 
-```shell
-# Install using Homebrew
-brew install --cask codex
-```
+桌面端接入、`CODEX_CLI_PATH` 和恢复方法见 [专属代理使用说明](docs/dedicated-proxy.md)。
 
-Then simply run `codex` to get started.
+## 使用前要知道
 
-<details>
-<summary>You can also go to the <a href="https://github.com/openai/codex/releases/latest">latest GitHub Release</a> and download the appropriate binary for your platform.</summary>
+- 当前版本面向 **Windows x64**。
+- 你需要自行准备可用的订阅、节点或分享链接。
+- 只会接管你登记的官方 ChatGPT 桌面版，其他程序不会跟着走。
+- 支持 UDP 的节点可以正常处理桌面版的 QUIC、语音等连接；节点不支持 UDP 时，这类连接会被拒绝，应用如果支持就会自行改用 TCP。系统里其他程序的 UDP 不会受到影响。
+- 官方桌面版更新到新目录后，先完全退出桌面版，再重新打开即可。服务会在启动时自动寻找新的安装目录，不需要你再次手动指定，也不会一直在后台扫描。
+- 不会修改 TLS 证书校验、系统代理或系统 DNS，也不会在服务器上创建公开代理。
+- 这是非官方分支，账号、节点和桌面版本不同都可能影响实际效果。第一次使用时建议保留原来的 Codex 安装方式，方便随时切回。
 
-Each GitHub Release contains many executables, but in practice, you likely want one of these:
+## 更多资料
 
-- macOS
-  - Apple Silicon/arm64: `codex-aarch64-apple-darwin.tar.gz`
-  - x86_64 (older Mac hardware): `codex-x86_64-apple-darwin.tar.gz`
-- Linux
-  - x86_64: `codex-x86_64-unknown-linux-musl.tar.gz`
-  - arm64: `codex-aarch64-unknown-linux-musl.tar.gz`
+- [专属代理的工作方式与配置](docs/dedicated-proxy.md)
+- [配置界面说明](web-preview/README.md)
+- [Windows 构建与发布](docs/windows-release.md)
+- [下载构建物与安装包](https://github.com/god13913/codex/releases)
+- [OpenAI Codex 官方仓库](https://github.com/openai/codex)
 
-Each archive contains a single entry with the platform baked into the name (e.g., `codex-x86_64-unknown-linux-musl`), so you likely want to rename it to `codex` after extracting it.
+## 许可证
 
-</details>
+Codex 源码沿用 [Apache-2.0](LICENSE)。随发行包提供的 Mihomo、ProxyBridge 和 WinDivert 保留各自的许可证与来源说明。
 
-### Using Codex with your ChatGPT plan
+这个项目与 OpenAI、MetaCubeX 没有隶属或官方合作关系。
 
-Run `codex` and select **Sign in with ChatGPT**. We recommend signing into your ChatGPT account to use Codex as part of your Plus, Pro, Business, Edu, or Enterprise plan. [Learn more about what's included in your ChatGPT plan](https://help.openai.com/en/articles/11369540-codex-in-chatgpt).
-
-You can also use Codex with an API key, but this requires [additional setup](https://developers.openai.com/codex/auth#sign-in-with-an-api-key).
-
-## Docs
-
-- [**Codex Documentation**](https://developers.openai.com/codex)
-- [**Contributing**](./docs/contributing.md)
-- [**Installing & building**](./docs/install.md)
-- [**Open source fund**](./docs/open-source-fund.md)
-
-This repository is licensed under the [Apache-2.0 License](LICENSE).
+本 README 由 OpenAI Codex 编写。
