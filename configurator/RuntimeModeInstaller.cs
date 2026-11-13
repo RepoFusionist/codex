@@ -43,8 +43,12 @@ internal static class RuntimeModeInstaller
         }
         else Commit(runtime, Desktop, desktop);
         // The elevated child's process environment does not propagate back to its parent.
-        Environment.SetEnvironmentVariable("CODEX_CLI_PATH",
-            Environment.GetEnvironmentVariable("CODEX_CLI_PATH", EnvironmentVariableTarget.User), EnvironmentVariableTarget.Process);
+        // Keep the parent process in the same verified state as the elevated
+        // child. A direct SetEnvironmentVariable here could silently leave the
+        // process scope stale after a partial user-scope update.
+        RuntimeInstaller.SetCliOverride(
+            Environment.GetEnvironmentVariable("CODEX_CLI_PATH", EnvironmentVariableTarget.User),
+            Environment.GetEnvironmentVariable("CODEX_CLI_PATH", EnvironmentVariableTarget.User));
         // Only after commit/readiness: old runtime generations remain available
         // throughout rollback. User-writable trees are cleaned unelevated.
         ManagedRuntime.Cleanup(Desktop, mode == Desktop ? runtime : null);
@@ -127,7 +131,7 @@ internal static class RuntimeModeInstaller
         if (args.Length != 6 || args[5] != Sid || !new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) return 10;
         var mode = args[1];
         if (mode != "disable" && mode != "uninstall") Normalize(mode);
-        Environment.SetEnvironmentVariable("CODEX_HOME", Path.GetFullPath(args[2]));
+        using var homeScope = PrivateStore.UseExplicitHome(args[2]);
         try { AssertDesktopClosed(); } catch { return 11; }
         Installed? before;
         try { before = Query(); if (before is not null) ValidateOwned(before); } catch { return 12; }
@@ -152,6 +156,7 @@ internal static class RuntimeModeInstaller
                 var prepare = new ProcessStartInfo(Path.Combine(runtime, "codex.exe"))
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
                 prepare.ArgumentList.Add("proxy"); prepare.ArgumentList.Add("service-prepare");
+                prepare.Environment["CODEX_HOME"] = PrivateStore.Home;
                 using var process = Process.Start(prepare)!;
                 var stdout = process.StandardOutput.ReadToEndAsync();
                 var stderr = process.StandardError.ReadToEndAsync();
@@ -200,14 +205,23 @@ internal static class RuntimeModeInstaller
         {
             try
             {
-                Restore(snapshots);
-                SetCli(oldUser, oldProcess);
-                if (created) { Stop(); Sc("delete", ServiceName); }
-                else if (changed && before is not null)
-                {
-                    Stop(); Configure(before.Binary, before.Start);
-                    if (before.State == 4) Start();
-                }
+                RollbackSteps(
+                    () => Restore(snapshots),
+                    () => SetCli(oldUser, oldProcess),
+                    () =>
+                    {
+                        if (created) { Stop(); Sc("delete", ServiceName); }
+                        else if (changed && before is not null)
+                        {
+                            Stop();
+                            // Deletion may have succeeded before a later wait failed.
+                            if (Query() is null) Create(before.Binary);
+                            Configure(before.Binary, before.Start);
+                            if (before.State == 4) Start();
+                        }
+                    });
+                // Keep the new runtime if any rollback step failed: a service
+                // or CLI override might still reference it.
                 if (preparedRuntime is not null) ManagedRuntime.Discard(preparedRuntime, Service);
                 return changed ? 14 : 13;
             }
@@ -221,23 +235,52 @@ internal static class RuntimeModeInstaller
 
     internal static void Restore(Dictionary<string, byte[]?> snapshot)
     {
-        foreach (var (name, bytes) in snapshot)
+        RollbackSteps(snapshot.Select(entry => (Action)(() =>
         {
+            var (name, bytes) = entry;
             var path = Path.Combine(PrivateStore.DirectoryPath, name);
             if (bytes is null) File.Delete(path);
             else PrivateStore.RestoreBytes(name, bytes);
-        }
+        })).ToArray());
+    }
+
+    internal static void RollbackSteps(params Action[] steps)
+    {
+        var failures = new List<Exception>();
+        foreach (var step in steps)
+            try { step(); }
+            catch (Exception error) { failures.Add(error); }
+        if (failures.Count != 0)
+            throw new InvalidOperationException("未能完整还原配置，请保留现有文件并检查 CLI 和 Windows 服务状态。", new AggregateException(failures));
+    }
+
+    internal static void RestoreConfiguration(Dictionary<string, byte[]?> snapshot, string? user, string? process)
+    {
+        RollbackSteps(() => Restore(snapshot), () => SetCli(user, process));
     }
 
     internal static JsonObject ReadObject(string name)
     {
         using var saved = PrivateStore.Read(name);
-        return saved is null ? new JsonObject() : JsonNode.Parse(saved.RootElement.GetRawText())!.AsObject();
+        if (saved is null) return new JsonObject();
+        if (saved.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidOperationException("配置文件内容无效。");
+        return JsonNode.Parse(saved.RootElement.GetRawText())!.AsObject();
     }
 
     internal static void SetEnabled(bool enabled, string? nodeMode = null)
     {
-        var settings = ReadObject("settings.json");
+        JsonObject settings;
+        try { settings = ReadObject("settings.json"); }
+        catch (Exception error) when (!enabled && error is (JsonException or InvalidOperationException or FormatException))
+        {
+            // A damaged settings file must not prevent restoring the official
+            // CLI. Preserve the exact original before writing disabled settings.
+            var path = Path.Combine(PrivateStore.DirectoryPath, "settings.json");
+            var bytes = File.ReadAllBytes(path);
+            try { PrivateStore.RestoreBytes("settings.invalid-" + Guid.NewGuid().ToString("N") + ".bak", bytes); }
+            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+            settings = new JsonObject();
+        }
         settings["enabled"] = enabled;
         if (nodeMode is not null) settings["mode"] = nodeMode;
         settings["updated_at"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); settings["last_error"] = null;
@@ -254,10 +297,7 @@ internal static class RuntimeModeInstaller
 
     private static void SetCli(string? user, string? process)
     {
-        Environment.SetEnvironmentVariable("CODEX_CLI_PATH", user, EnvironmentVariableTarget.User);
-        Environment.SetEnvironmentVariable("CODEX_CLI_PATH", process, EnvironmentVariableTarget.Process);
-        if (Environment.GetEnvironmentVariable("CODEX_CLI_PATH", EnvironmentVariableTarget.User) != user) throw new IOException("CLI selection failed");
-        RuntimeInstaller.BroadcastEnvironment();
+        RuntimeInstaller.SetCliOverride(user, process);
     }
 
     private static void AssertDesktopClosed()

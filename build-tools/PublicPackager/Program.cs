@@ -12,8 +12,8 @@ Directory.CreateDirectory(assets);
 using (var state = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(staged, "build-result.json"))))
     if (!state.RootElement.GetProperty("success").GetBoolean() || state.RootElement.GetProperty("stage").GetString() != "Release")
         throw new InvalidOperationException("Release build is not complete");
-var binaries = new[] { "codex", "codex-code-mode-host", "codex-windows-sandbox-setup", "codex-windows-sandbox-service", "codex-command-runner" };
-var files = binaries.Select(name => name + ".exe").Concat(new[] { "codex-mihomo.exe", "ProxyBridge.dll", "WinDivert.dll", "WinDivert64.sys", "codex-dedicated-proxy.distribution" }).ToArray();
+var binaries = new[] { "codex", "codex-proxy-service", "codex-code-mode-host", "codex-windows-sandbox-setup", "codex-windows-sandbox-service", "codex-command-runner" };
+var files = binaries.Select(name => name + ".exe").Concat(new[] { "codex-package.json", "codex-path/rg.exe", "codex-resources/codex-command-runner.exe", "codex-resources/codex-windows-sandbox-setup.exe", "codex-mihomo.exe", "ProxyBridge.dll", "WinDivert.dll", "WinDivert64.sys", "codex-dedicated-proxy.distribution" }).ToArray();
 string Hash(string path) { using var stream = File.OpenRead(path); return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant(); }
 foreach (var binary in binaries)
     if (Hash(Path.Combine(staged, binary + ".exe")) != Hash(Path.Combine(compiledRelease, binary + ".exe")))

@@ -20,7 +20,7 @@ Git 只保存可审查的源码和测试输入。`CodexProxySetup.exe`、`runtim
 目标环境是 Windows x64。需要：
 
 - Windows PowerShell 5.1（不要用 PowerShell 7 验证构建脚本兼容性）。
-- `codex-rs/rust-toolchain.toml` 指定的 Rust 1.99.1、Visual Studio C++ 工具链、Windows SDK、.NET 8 SDK 和 Node.js。
+- `codex-rs/rust-toolchain.toml` 指定的 Rust 版本、Visual Studio C++ 工具链、Windows SDK、.NET 8 SDK 和 Node.js。
 - 固定版本的 Mihomo 1.19.32、WinDivert 2.2.2 以及 `rg.exe`。脚本会校验固定 SHA-256；不要用未校验的替代文件。
 - 工作区父目录中的 `.toolchain/` 和 `third-party/` 材料。构建脚本从仓库父目录寻找它们，因此建议保持如下布局：
 
@@ -32,6 +32,14 @@ Git 只保存可审查的源码和测试输入。`CodexProxySetup.exe`、`runtim
 ```
 
 不要把 `.toolchain/`、私有配置或用户目录复制到仓库。缺少固定材料时应先补齐材料，不要把本机路径写进源码。
+
+已有多工作树工作区中的 `runtime/build-dedicated-runtime-with-progress.ps1` 默认使用已合并的 `codex-publish/`，可通过 `-SourceDirectory` 显式指定其他源码树；日志和状态记录实际源码目录。Cargo 缓存统一使用工作区的 `runtime/compile-target/`。一键 CMD 不固定并行度，默认按 CPU 核数计算，需要时使用 `-BuildJobs` 覆盖。离线模式缺少依赖或 Rusty V8 缓存时应先补齐缓存，不会自动切换联网构建。
+
+安装器运行时清单必须保留 `codex-package.json`、`codex-path/rg.exe` 和 `codex-resources/` 下的命令执行及沙箱设置助手。新版 CLI 从包元数据读取版本并发现内置工具；元数据版本从当前源码的 Cargo 工作区版本生成，不能写死旧版号。打包、解包和 PublicAudit 使用一致的 15 个文件清单，嵌套路径仅允许上述三个固定助手路径。
+
+配置器与带专用发行标记的普通 CLI 统一使用当前用户目录下的 `.codex/`，不因继承了 `CODEX_HOME` 而切换；默认目录尚未存在时也不回退到其他配置。模型缓存、专用代理配置及独立网络入口沿用这一用户目录。内部 `proxy` 子命令仍接受服务流程显式传入的目录；后台服务继续使用受保护的私有配置副本。配置器内部显式目录使用可恢复的作用域，服务准备子进程单独传入 `CODEX_HOME`。测试使用显式临时目录作用域，未带发行标记的上游测试程序保留原有临时 `CODEX_HOME` 隔离能力。此规则不会修改用户级环境变量或迁移已有配置。
+
+模型缓存由上游模型管理器按账号、版本和有效期正常读取和刷新，不再自动注入 `model_catalog_json` 静态覆盖；用户在主配置或命令行中显式设置的模型目录仍按原有优先级生效。代理配置无法读取时，独立环境入口必须报错，不能当作“代理未启用”继续请求。停用时遇到损坏的代理设置，先在同一私有目录保留 `settings.invalid-*.bak` 原始备份，再写入停用状态；启用操作不会自动覆盖损坏设置。回滚会继续尝试所有配置文件、CLI 两个作用域及服务恢复，不能因第一项失败而跳过后续恢复；回滚不完整时保留新运行时以免留下悬空指向。
 
 当前 Windows SDK 材料需要包含 `volatileaccessu.lib`；`scripts/cache-windows-sdk.cjs` 已将它纳入官方 SDK 的提取列表。Rusty V8 缓存按版本分别保存，升级依赖时不会覆盖旧版本缓存。
 

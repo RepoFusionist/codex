@@ -125,7 +125,12 @@ impl EnvironmentRegistryClient {
         // exec-server dialling cloud-environment IPs directly where they are blocked.
         // Re-bind the dedicated proxy here so registry traffic reaches the local
         // kernel. When the dedicated proxy is disabled this is a no-op.
-        let http_client_factory = match codex_dedicated_proxy::configured_proxy_endpoint() {
+        let endpoint = codex_dedicated_proxy::configured_proxy_endpoint().map_err(|_| {
+            ExecServerError::EnvironmentRegistryConfig(
+                "dedicated proxy configuration cannot be read; registry requests were not sent".into(),
+            )
+        })?;
+        let http_client_factory = match endpoint {
             Some(endpoint) => http_client_factory.with_dedicated_proxy(endpoint),
             None => http_client_factory,
         };

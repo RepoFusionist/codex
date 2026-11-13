@@ -3,6 +3,7 @@
     [string]$CorePath = '',
     [string]$BuildProxy = '',
     [string]$RegistryBridge = '',
+    [string]$CargoConfigPath = '',
     [string]$TargetDirectory = '',
     [string]$OutputDirectory = '',
     [string]$RgPath = '',
@@ -52,6 +53,13 @@ function Write-Utf8NoBom {
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $workspaceRoot = Split-Path $repoRoot -Parent
+$workspaceManifest = Get-Content -LiteralPath (Join-Path $repoRoot 'codex-rs\Cargo.toml') -Raw -Encoding UTF8
+$packageSection = [regex]::Match($workspaceManifest, '(?ms)^\[workspace\.package\]\s*\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
+$versionMatch = [regex]::Match($packageSection, '(?m)^version\s*=\s*"([^"]+)"')
+if (!$versionMatch.Success) { throw 'Cannot resolve the workspace release version.' }
+$distributionVersion = $versionMatch.Groups[1].Value
+$env:STABLE_GIT_COMMIT = (& git -C $repoRoot rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $env:STABLE_GIT_COMMIT -notmatch '^[0-9a-f]{40}$') { throw 'Cannot resolve the source commit.' }
 $voiceEnabled = [bool]$VoicePackageDirectory
 $voiceTarget = 'x86_64-pc-windows-msvc'
 $voicePackageRoot = $null
@@ -132,7 +140,7 @@ if ($Stage -in @('Dev', 'Release')) {
 if ($TargetDirectory) {
     $env:CARGO_TARGET_DIR = [IO.Path]::GetFullPath($TargetDirectory)
 } else {
-    $env:CARGO_TARGET_DIR = Join-Path $repoRoot 'codex-rs\target'
+    $env:CARGO_TARGET_DIR = Join-Path $workspaceRoot 'runtime\compile-target'
 }
 if ($FreshBuild) {
     if (Test-Path -LiteralPath $env:CARGO_TARGET_DIR) {
@@ -229,6 +237,7 @@ function Save-RemoteArtifact {
         [Parameter(Mandatory = $true)][string]$Destination,
         [string]$Proxy
     )
+    if ($Offline) { throw "Offline build is missing a cached Rusty V8 artifact: $([IO.Path]::GetFileName($Destination))" }
     $temporary = "$Destination.download"
     $request = @{
         Uri = $Uri
@@ -332,6 +341,7 @@ Push-Location (Join-Path $repoRoot 'codex-rs')
 try {
     $cargo = Join-Path $rustBin 'cargo.exe'
     $registryArguments = @()
+    if ($CargoConfigPath) { $registryArguments += @('--config', ([IO.Path]::GetFullPath($CargoConfigPath))) }
     if ($Offline) { $registryArguments += '--offline' }
     if ($RegistryBridge) {
         $registryArguments += @('--config', 'source.crates-io.replace-with="codex-build-cache"', '--config', "source.codex-build-cache.registry=`"$RegistryBridge`"")
@@ -422,14 +432,14 @@ try {
                 buildCommit = $voiceInputManifest.buildCommit
                 appTarget = $voiceTarget
                 voiceTarget = $voiceTarget
-                appVersion = '0.162.0+dedicated'
+                appVersion = $distributionVersion
                 sha256 = $voiceManifestHashes
             }
             Write-Utf8NoBom -Path (Join-Path $voiceDestination 'manifest.json') -Content ($voiceManifest | ConvertTo-Json -Depth 6)
         }
         $packageMetadata = [ordered]@{
             layoutVersion = 1
-            version = '0.162.0+dedicated'
+            version = $distributionVersion
             target = $voiceTarget
             variant = 'codex'
             # The dedicated distribution keeps codex.exe at its historical root path.
@@ -472,7 +482,8 @@ try {
             if (!(Test-Path -LiteralPath $materialPath)) { throw "Missing Mihomo distribution material: $material" }
             Copy-Item -LiteralPath $materialPath -Destination $destination
         }
-        $distributionLabel = if ($voiceEnabled) { 'Codex 0.162.0 + Mihomo 1.19.32 + official voice runtime' } else { 'Codex 0.162.0 + Mihomo 1.19.32' }
+        $distributionLabel = "Codex $distributionVersion + Mihomo 1.19.32"
+        if ($voiceEnabled) { $distributionLabel += ' + official voice runtime' }
         Write-Utf8NoBom -Path (Join-Path $destination 'codex-dedicated-proxy.distribution') -Content $distributionLabel
         $buildResultJson = @{ success=$true; stage=$Stage; targetDirectory=$env:CARGO_TARGET_DIR; outputDirectory=$destination;
            freshBuild=[bool]$FreshBuild; voiceEnabled=$voiceEnabled; testsRun=$false; completedAt=[DateTimeOffset]::Now.ToString('o') } |

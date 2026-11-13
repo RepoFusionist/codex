@@ -36,10 +36,7 @@ internal static class ProxyConfiguration
         }
         catch
         {
-            RuntimeModeInstaller.Restore(saved);
-            Environment.SetEnvironmentVariable("CODEX_CLI_PATH", oldUser, EnvironmentVariableTarget.User);
-            Environment.SetEnvironmentVariable("CODEX_CLI_PATH", oldProcess, EnvironmentVariableTarget.Process);
-            RuntimeInstaller.BroadcastEnvironment();
+            RuntimeModeInstaller.RestoreConfiguration(saved, oldUser, oldProcess);
             throw;
         }
         finally { foreach (var bytes in saved.Values) if (bytes is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }

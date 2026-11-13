@@ -715,9 +715,9 @@ root.addEventListener('click', async event => {
     } else if (action === 'save-profile') await saveProfile();
     else if (action === 'delete-profile') await deleteSelected();
     else if (action === 'export-profile') await exportSelected();
-    else if (action === 'disable-proxy') showConfirm('停用代理并恢复官方版 CLI？', '确认停用当前代理配置？', async () => {
-      if (window.codexProxy?.native) await window.codexProxy.request('disableProxy');
-      state.settings.enabled = false; state.settings.cliPathMismatch = false; state.settings.activeProfileId = null; await persistSettings(); render(); toast('代理配置已停用。');
+    else if (action === 'disable-proxy') showConfirm('停用代理并恢复官方版 CLI？', '请先完全退出 Codex 桌面。停用后重新打开桌面才会切换 CLI。', async () => {
+      const result = window.codexProxy?.native ? await window.codexProxy.request('disableProxy') : null;
+      state.settings.enabled = false; state.settings.cliPathMismatch = false; state.settings.activeProfileId = null; await persistSettings(); render(); toast(result || '代理配置已停用。请完全退出 Codex 桌面后重新打开。');
     });
     else if (action === 'uninstall-proxy') showConfirm('卸载专属代理？', '这将停止并移除 Windows 服务，删除专属运行时和本地代理配置。官方桌面和配置器本身不会删除。', async () => {
       await withOperation('正在卸载专属代理…', async () => {

@@ -11,9 +11,13 @@ internal sealed class WebConfiguratorForm : Form
     private readonly WebView2 browser = new() { Dock = DockStyle.Fill };
     private readonly Panel operationPanel = new() { Dock = DockStyle.Bottom, Height = 52, Visible = false,
         BackColor = Color.FromArgb(232, 237, 247), Padding = new Padding(16, 8, 16, 8) };
-    private readonly Label operationLabel = new() { AutoSize = true, Text = "正在处理…", Anchor = AnchorStyles.Left };
+    private readonly Label operationLabel = new() { Dock = DockStyle.Fill, AutoEllipsis = true, Text = "正在处理…", TextAlign = ContentAlignment.MiddleLeft };
     private readonly ProgressBar operationProgress = new() { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 24 };
+    private readonly System.Windows.Forms.Timer operationTimer = new() { Interval = 1000 };
     private readonly ConfiguratorBridge bridge;
+    private int? activeOperationId;
+    private DateTimeOffset operationStarted;
+    private string operationText = "";
     private bool showingFallback;
 
     internal WebConfiguratorForm()
@@ -25,15 +29,25 @@ internal sealed class WebConfiguratorForm : Form
         MinimumSize = new Size(840, 620);
         AutoScaleMode = AutoScaleMode.Dpi;
         var operationLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
-        operationLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 270));
-        operationLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        operationLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 65));
+        operationLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 35));
         operationLayout.Controls.Add(operationLabel, 0, 0);
         operationLayout.Controls.Add(operationProgress, 1, 0);
         operationPanel.Controls.Add(operationLayout);
         Controls.Add(browser);
         Controls.Add(operationPanel);
         bridge = new ConfiguratorBridge(this);
+        operationTimer.Tick += (_, _) => UpdateOperationLabel();
         Shown += async (_, _) => await InitializeAsync();
+        FormClosing += (_, args) =>
+        {
+            if (args.CloseReason == CloseReason.UserClosing && activeOperationId is not null)
+            {
+                args.Cancel = true;
+                SetOperationProgress(true, "操作进行中，请等待完成后关闭窗口。");
+            }
+        };
+        FormClosed += (_, _) => operationTimer.Dispose();
     }
 
     private async Task InitializeAsync()
@@ -97,7 +111,8 @@ internal sealed class WebConfiguratorForm : Form
     private async void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
         int id = 0;
-        var showDisableProgress = false;
+        var ownsProgress = false;
+        object? reply = null;
         try
         {
             var message = args.WebMessageAsJson;
@@ -107,35 +122,94 @@ internal sealed class WebConfiguratorForm : Form
             id = root.GetProperty("id").GetInt32();
             var method = root.GetProperty("method").GetString() ?? "";
             var payload = root.TryGetProperty("payload", out var value) ? value.Clone() : default;
-            showDisableProgress = method is "disableProxy" or "uninstallProxy";
-            if (showDisableProgress)
+            var label = OperationLabel(method);
+            if (label is not null)
             {
-                SetOperationProgress(true, method == "uninstallProxy"
-                    ? "正在卸载专属代理、服务和运行时…"
-                    : "正在停用专属代理并移除 Windows 服务…");
-                // Give the native progress bar a paint opportunity before the
-                // hidden elevated helper is started and awaited.
-                await Task.Yield();
+                if (activeOperationId is not null) throw new InvalidOperationException("上一项操作正在进行，请等待完成。");
+                activeOperationId = id;
+                ownsProgress = true;
+                operationStarted = DateTimeOffset.Now;
+                browser.Enabled = false;
+                UseWaitCursor = true;
+                SetOperationProgress(true, label);
+                // Allow an actual paint before signature checks, file parsing
+                // or the administrator authorization prompt can take time.
+                operationPanel.Update();
+                await Task.Delay(50);
             }
-            var result = await bridge.DispatchAsync(method, payload);
-            browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result }));
+            var progress = new Progress<string>(text =>
+            {
+                if (activeOperationId == id && !IsDisposed) SetOperationProgress(true, text);
+            });
+            var result = await bridge.DispatchAsync(method, payload, progress);
+            reply = new { id, result };
         }
         catch (Exception error)
         {
             var message = error is InvalidOperationException ? error.Message : "操作失败，请检查网络或本机配置。";
-            browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, error = message }));
+            reply = new { id, error = message };
         }
         finally
         {
-            if (showDisableProgress) SetOperationProgress(false, "");
+            // Release the host-side busy state before replying. The web UI continues
+            // from a successful reply by persisting profile/settings in new requests.
+            // If the reply were posted first, those requests could be rejected by
+            // this still-active operation and show a false "previous operation"
+            // error even though configuration had already succeeded.
+            if (ownsProgress)
+            {
+                activeOperationId = null;
+                if (!IsDisposed)
+                {
+                    browser.Enabled = true;
+                    UseWaitCursor = false;
+                    SetOperationProgress(false, "");
+                }
+            }
         }
+        if (reply is not null) PostReply(reply);
+    }
+
+    private void PostReply(object reply)
+    {
+        if (!IsDisposed && !browser.IsDisposed && browser.CoreWebView2 is { } core)
+            core.PostWebMessageAsJson(JsonSerializer.Serialize(reply));
+    }
+
+    private static string? OperationLabel(string method) => method switch
+    {
+        "loadState" => "正在读取已保存配置…",
+        "applyProfile" => "正在保存配置并准备运行组件…",
+        "disableProxy" => "正在停用代理并恢复官方 CLI…",
+        "uninstallProxy" => "正在卸载代理、服务和运行时…",
+        "fetchNodes" => "正在下载并解析订阅节点…",
+        "importFile" => "正在选择并读取配置文件…",
+        "importClipboard" => "正在读取并解析剪贴板节点…",
+        "getNodeExitIpv4" => "正在准备所选节点的出口检测…",
+        "locateDesktop" => "正在查找并验证官方桌面…",
+        "chooseDesktop" => "正在选择并验证桌面文件…",
+        "verifyDesktop" => "正在验证桌面文件签名…",
+        "exportProfile" => "正在导出配置文件…",
+        // These are short state-store writes. The web UI intentionally sends
+        // saveProfile and saveSettings together after applyProfile, while
+        // ConfiguratorBridge.storeGate already serializes the actual writes.
+        // They must not participate in the foreground-operation busy guard.
+        _ => null
+    };
+
+    private void UpdateOperationLabel()
+    {
+        var seconds = Math.Max(0, (int)(DateTimeOffset.Now - operationStarted).TotalSeconds);
+        operationLabel.Text = seconds > 0 ? $"{operationText} 已用 {seconds} 秒" : operationText;
     }
 
     private void SetOperationProgress(bool visible, string text)
     {
         if (IsDisposed) return;
-        operationLabel.Text = text;
+        operationText = text;
+        UpdateOperationLabel();
         operationPanel.Visible = visible;
-        if (visible) operationPanel.BringToFront();
+        if (visible) { operationTimer.Start(); operationPanel.BringToFront(); }
+        else operationTimer.Stop();
     }
 }

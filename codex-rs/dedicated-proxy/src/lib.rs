@@ -186,21 +186,11 @@ pub fn enabled(home: &Path) -> Result<bool> {
 }
 
 /// Fixed local endpoint for processes that should reuse the kernel another process
-/// already started, instead of starting a second one. Returns `None` when the
-/// dedicated proxy is disabled or its settings cannot be read.
-pub fn proxy_endpoint(home: &Path) -> Option<String> {
-    let settings = storage::settings(home).ok()?;
-    storage::endpoint_for(&settings)
-}
-
-/// Resolves CODEX_HOME the same way the diagnostic entrypoint does, so callers that
-/// do not already carry a home path can still find the endpoint.
-fn default_codex_home() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").map(|value| PathBuf::from(value).join(".codex"))
-        })
+/// already started, instead of starting a second one. Only disabled settings
+/// return `None`; unreadable or invalid configuration must never enable fallback.
+pub fn proxy_endpoint(home: &Path) -> Result<Option<String>> {
+    let settings = storage::settings(home).context("cannot load dedicated proxy configuration")?;
+    Ok(storage::endpoint_for(&settings))
 }
 
 /// Returns the per-user Codex home used by the official desktop installation.
@@ -215,18 +205,29 @@ pub fn official_codex_home() -> Option<PathBuf> {
     #[cfg(not(windows))]
     let profile = std::env::var_os("HOME");
 
-    profile.map(|value| PathBuf::from(value).join(".codex"))
+    profile
+        .filter(|value| !value.is_empty())
+        .map(|value| PathBuf::from(value).join(".codex"))
 }
 
-/// Returns the official model cache when it is available.
-pub fn official_model_catalog_path() -> Option<PathBuf> {
-    let path = official_codex_home()?.join("models_cache.json");
-    path.is_file().then_some(path)
+/// Ordinary dedicated executables use the default user home. Unmarked upstream
+/// binaries and test executables retain explicit CODEX_HOME isolation.
+pub fn user_codex_home() -> Option<PathBuf> {
+    if custom_distribution() {
+        official_codex_home()
+    } else {
+        std::env::var_os("CODEX_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(official_codex_home)
+    }
 }
 
-/// Convenience wrapper around [`proxy_endpoint`] for standalone processes.
-pub fn configured_proxy_endpoint() -> Option<String> {
-    proxy_endpoint(&default_codex_home()?)
+/// Uses the same default user home as the configurator and ordinary dedicated CLI.
+/// Internal workers with an explicit home must use [`proxy_endpoint`] directly.
+pub fn configured_proxy_endpoint() -> Result<Option<String>> {
+    let home = user_codex_home().context("cannot locate the default Codex home")?;
+    proxy_endpoint(&home)
 }
 
 pub fn custom_distribution() -> bool {
@@ -889,6 +890,25 @@ pub async fn manage(home: &Path, action: &str, from_stdin: bool) -> Result<serde
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_proxy_settings_do_not_select_the_disabled_route() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(proxy_endpoint(home.path()).unwrap().is_none());
+        let directory = storage::directory(home.path());
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("settings.json"), "PRIVATE_INVALID_SETTINGS").unwrap();
+        let error = proxy_endpoint(home.path()).unwrap_err().to_string();
+        assert!(!error.contains("PRIVATE_INVALID_SETTINGS"));
+        for enabled in [true, false] {
+            storage::save_settings(home.path(), &storage::Settings {
+                enabled,
+                updated_at: storage::now(),
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(proxy_endpoint(home.path()).unwrap().is_some(), enabled);
+        }
+    }
 
     fn local_proxy_fixture(method: u8, status: u8) -> (u16, std::thread::JoinHandle<()>) {
         use std::io::Write;

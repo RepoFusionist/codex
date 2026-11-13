@@ -22,6 +22,7 @@ internal sealed class MainForm : Form
     private string? sourceUrl;
     private string? desktop;
     private bool busy;
+    private int operationVersion;
 
     internal MainForm()
     {
@@ -69,24 +70,31 @@ internal sealed class MainForm : Form
         save.BackColor = accent; save.ForeColor = Color.White; save.FlatAppearance.BorderSize = 0;
         buttons.Controls.Add(save);
         buttons.Controls.Add(Button("打开官方桌面", async () => { await OpenDesktopAsync(); }, 148));
-        buttons.Controls.Add(Button("自动定位", async () => { LocateDesktop(); await Task.CompletedTask; }, 112));
-        buttons.Controls.Add(Button("选择桌面文件", async () => { ChooseDesktop(); await Task.CompletedTask; }, 148));
+        buttons.Controls.Add(Button("自动定位", LocateDesktopAsync, 112));
+        buttons.Controls.Add(Button("选择桌面文件", ChooseDesktopAsync, 148));
         buttons.Controls.Add(Button("停用专属代理", async () => await DisableAsync(), 148));
         root.Controls.Add(buttons, 0, 4);
-        var statusRow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, AutoSize = false };
-        statusRow.Controls.Add(status);
-        statusRow.Controls.Add(operationProgress);
+        // Reserve a progress column so long messages cannot push it off-screen.
+        var statusRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+        statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 180));
+        status.AutoSize = false;
+        status.Dock = DockStyle.Fill;
+        status.TextAlign = ContentAlignment.MiddleLeft;
+        operationProgress.Dock = DockStyle.Fill;
+        statusRow.Controls.Add(status, 0, 0);
+        statusRow.Controls.Add(operationProgress, 1, 0);
         var messages = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
         messages.Controls.Add(statusRow, 0, 0); messages.Controls.Add(desktopLabel, 0, 1);
         root.Controls.Add(messages, 0, 5);
         var footer = new FlowLayoutPanel { Dock = DockStyle.Fill };
         var licenses = new LinkLabel { Text = "许可与源码", AutoSize = true, Margin = new Padding(0, 5, 24, 0) };
-        licenses.LinkClicked += (_, _) => ShowLicenses();
+        licenses.LinkClicked += async (_, _) => await RunOperationAsync("正在读取许可与源码…", ShowLicensesAsync);
         footer.Controls.Add(licenses);
         footer.Controls.Add(new Label { Text = "桌面升级后请重新保存一次配置；启动时请点击允许管理员授权。", AutoSize = true, ForeColor = Color.FromArgb(91, 105, 126), Margin = new Padding(0, 5, 0, 0) });
         root.Controls.Add(footer, 0, 6);
-        Shown += (_, _) => LoadExisting();
-        FormClosing += (_, e) => { if (busy) { e.Cancel = true; SetStatus("操作进行中，请等待完成。", false); } };
+        Shown += async (_, _) => await RunOperationAsync("正在读取已保存配置…", LoadExistingAsync);
+        FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing && busy) { e.Cancel = true; SetStatus("操作进行中，请等待完成。", false); } };
     }
 
     private TabPage BuildSubscriptionTab()
@@ -167,17 +175,40 @@ internal sealed class MainForm : Form
         button.FlatAppearance.BorderColor = Color.FromArgb(210, 219, 232);
         button.Click += async (_, _) =>
         {
-            if (busy) return;
-            try { await action(); }
-            catch (InvalidOperationException error) { SetStatus(error.Message, true); }
-            catch { SetStatus("操作失败。请检查网络、文件权限，并确认官方桌面已安装。", true); }
+            await RunOperationAsync($"正在处理「{text}」…", action);
         };
         actions.Add(button); return button;
     }
+    private async Task RunOperationAsync(string message, Func<Task> action)
+    {
+        if (busy) return;
+        operationVersion++;
+        SetBusy(true);
+        SetStatus(message, false);
+        try
+        {
+            operationProgress.Update();
+            await Task.Delay(50); // Paint feedback before starting the operation.
+            await action();
+            if (status.Text == message) SetStatus("操作已结束。", false);
+        }
+        catch (InvalidOperationException error) { SetStatus(error.Message, true); }
+        catch { SetStatus("操作失败。请检查网络、文件权限，并确认官方桌面已安装。", true); }
+        finally { SetBusy(false); }
+    }
+
     private void SetStatus(string text, bool error)
     { status.Text = text; status.ForeColor = error ? Color.FromArgb(176, 44, 44) : Color.FromArgb(47, 93, 72); }
     private void SetBusy(bool value)
-    { busy = value; operationProgress.Visible = value; foreach (var action in actions) action.Enabled = !value; nodes.Enabled = !value; installationMode.Enabled = !value; UseWaitCursor = value; }
+    {
+        busy = value;
+        operationProgress.Visible = value;
+        foreach (var action in actions) action.Enabled = !value;
+        nodes.Enabled = installationMode.Enabled = subscription.Enabled = protocol.Enabled = port.Enabled = !value;
+        foreach (var field in fields.Values) field.Enabled = !value;
+        if (!value) UpdateManualFields();
+        UseWaitCursor = value;
+    }
     private void UpdateManualFields()
     {
         var ws = protocol.SelectedIndex is 1 or 2 or 5;
@@ -206,7 +237,7 @@ internal sealed class MainForm : Form
         if (!Uri.TryCreate(input, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.UserInfo.Length != 0)
             throw new InvalidOperationException("请输入不含用户名密码的 HTTPS 订阅链接。");
         var preferred = string.Equals(sourceUrl, input, StringComparison.Ordinal) ? Selected : null;
-        SetBusy(true); SetStatus("正在下载订阅…", false);
+        SetStatus("正在下载订阅…", false);
         try
         {
             using var handler = new HttpClientHandler { AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.All };
@@ -221,13 +252,14 @@ internal sealed class MainForm : Form
             int read;
             while ((read = await stream.ReadAsync(buffer, cancellation.Token)) != 0)
             { if (data.Length + read > 4 * 1024 * 1024) throw new InvalidOperationException("订阅超过 4 MB。"); await data.WriteAsync(buffer.AsMemory(0, read)); }
-            var items = NodeCatalog.Parse(Encoding.UTF8.GetString(data.ToArray()));
+            var text = Encoding.UTF8.GetString(data.ToArray());
+            SetStatus("正在解析订阅节点…", false);
+            var items = await Task.Run(() => NodeCatalog.Parse(text));
             SetNodes(items, input, preferred?.Id, preferred?.Name);
             SetStatus(items.Count > 1 ? "订阅已读取，请选择一个节点后保存。" : "订阅已读取，可以保存配置。", false);
         }
         catch (HttpRequestException) { throw new InvalidOperationException("订阅下载失败。请检查网络，或导入已经下载的 Clash 文件。"); }
         catch (OperationCanceledException) { throw new InvalidOperationException("订阅下载超时，请稍后重试。"); }
-        finally { SetBusy(false); }
     }
 
     private async Task ImportFileAsync()
@@ -235,15 +267,18 @@ internal sealed class MainForm : Form
         using var dialog = new OpenFileDialog { Title = "选择自己的 Clash 配置或节点文件", Filter = "节点配置|*.yaml;*.yml;*.json;*.txt|所有文件|*.*" };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         if (new FileInfo(dialog.FileName).Length > 4 * 1024 * 1024) throw new InvalidOperationException("配置超过 4 MB。");
-        SetNodes(NodeCatalog.Parse(await File.ReadAllTextAsync(dialog.FileName)), null);
+        var text = await File.ReadAllTextAsync(dialog.FileName);
+        var items = await Task.Run(() => NodeCatalog.Parse(text));
+        SetNodes(items, null);
         SetStatus("已导入文件。选择一个节点后作为固定节点保存。", false);
     }
-    private Task ImportClipboardAsync()
+    private async Task ImportClipboardAsync()
     {
         if (!Clipboard.ContainsText()) throw new InvalidOperationException("剪贴板里没有节点配置。");
-        SetNodes(NodeCatalog.Parse(Clipboard.GetText()), null);
+        var text = Clipboard.GetText();
+        var items = await Task.Run(() => NodeCatalog.Parse(text));
+        SetNodes(items, null);
         SetStatus("已导入剪贴板。选择一个节点后作为固定节点保存。", false);
-        return Task.CompletedTask;
     }
     private void AddManualNode()
     {
@@ -272,27 +307,27 @@ internal sealed class MainForm : Form
         if (sourceUrl is not null && !string.Equals(sourceUrl, subscription.Text.Trim(), StringComparison.Ordinal))
             throw new InvalidOperationException("订阅链接已修改，请先点击“获取 / 刷新节点”，再选择一个节点保存。");
         var selected = Selected ?? throw new InvalidOperationException("请先添加配置并选择一个节点。");
-        if (desktop is null) throw new InvalidOperationException("没有找到官方桌面，请点击“自动定位”或选择桌面文件。");
-        DesktopLocator.Verify(desktop);
-        SetBusy(true);
-        try
+        var desktopPath = desktop ?? throw new InvalidOperationException("没有找到官方桌面，请点击“自动定位”或选择桌面文件。");
+        var service = installationMode.SelectedIndex == 0;
+        var node = new NodeItem(new Dictionary<string, object?>(selected.Data));
+        var subscriptionUrl = sourceUrl;
+        var version = operationVersion;
+        var progress = new Progress<string>(message =>
         {
-            var service = installationMode.SelectedIndex == 0;
-            await ProxyConfiguration.ApplyAsync(selected, sourceUrl, desktop,
-                service ? RuntimeModeInstaller.Service : RuntimeModeInstaller.Desktop,
-                new Progress<string>(message => SetStatus(message, false)));
-            SetStatus((service ? "Windows 服务已就绪，请正常重新打开官方桌面。" : "已按「不安装服务」方式配置。重开桌面时请点击允许管理员授权提示。") + ManagedRuntime.Notice, false);
-            desktopLabel.Text = "官方桌面已登记；订阅与节点凭据已加密保存。";
-        }
-        finally { SetBusy(false); }
+            if (busy && version == operationVersion) SetStatus(message, false);
+        });
+        await Task.Run(() => ProxyConfiguration.ApplyAsync(node, subscriptionUrl, desktopPath,
+            service ? RuntimeModeInstaller.Service : RuntimeModeInstaller.Desktop, progress));
+        SetStatus((service ? "Windows 服务已就绪，请正常重新打开官方桌面。" : "已按「不安装服务」方式配置。重开桌面时请点击允许管理员授权提示。") + ManagedRuntime.Notice, false);
+        desktopLabel.Text = "官方桌面已登记；订阅与节点凭据已加密保存。";
     }
 
-    private void LoadExisting()
+    private async Task LoadExistingAsync()
     {
         try
         {
-            using var settings = PrivateStore.Read("settings.json");
-            if (settings is null) return;
+            using var settings = await Task.Run(() => PrivateStore.Read("settings.json"));
+            if (settings is null) { SetStatus("添加订阅或节点，然后选择一个节点保存。", false); return; }
             var mode = settings.RootElement.GetProperty("mode").GetString();
             if (mode == "subscription")
             {
@@ -316,55 +351,55 @@ internal sealed class MainForm : Form
         }
         catch { SetStatus("已有配置无法读取，请重新配置。", true); }
     }
-    private void LocateDesktop()
+    private async Task LocateDesktopAsync()
     {
-        var found = DesktopLocator.Find();
+        var found = await Task.Run(DesktopLocator.Find);
         if (found is null)
         {
             desktop = null;
             desktopLabel.Text = "未找到官方桌面，请安装后重试或选择文件。";
             throw new InvalidOperationException("没有找到官方桌面，请先安装官方 Codex 桌面，或点击「选择桌面文件」手动指定。");
         }
-        DesktopLocator.Verify(found);
+        await Task.Run(() => DesktopLocator.Verify(found));
         desktop = found;
         desktopLabel.Text = "已找到有效签名的官方桌面。";
         SetStatus("自动定位完成。", false);
     }
-    private void ChooseDesktop()
+    private async Task ChooseDesktopAsync()
     {
         using var dialog = new OpenFileDialog { Title = "选择官方桌面 ChatGPT.exe", Filter = "官方桌面|ChatGPT.exe", CheckFileExists = true };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        DesktopLocator.Verify(dialog.FileName); desktop = dialog.FileName;
+        var path = dialog.FileName;
+        await Task.Run(() => DesktopLocator.Verify(path)); desktop = path;
         desktopLabel.Text = "已选择有效签名的官方桌面。";
     }
-    private Task OpenDesktopAsync()
+    private async Task OpenDesktopAsync()
     {
-        if (desktop is null) throw new InvalidOperationException("请先安装或选择官方桌面。");
-        DesktopLocator.Verify(desktop);
-        using var meta = PrivateStore.Read("configurator.json");
-        if (RuntimeModeInstaller.CurrentMode() == RuntimeModeInstaller.Desktop && meta is not null && meta.RootElement.TryGetProperty("runtime_directory", out var runtime))
-            RuntimeInstaller.RegisterDesktop(runtime.GetString()!, desktop);
-        RuntimeInstaller.LaunchDesktop(desktop);
+        var desktopPath = desktop ?? throw new InvalidOperationException("请先安装或选择官方桌面。");
+        await Task.Run(() =>
+        {
+            DesktopLocator.Verify(desktopPath);
+            using var meta = PrivateStore.Read("configurator.json");
+            if (RuntimeModeInstaller.CurrentMode() == RuntimeModeInstaller.Desktop && meta is not null && meta.RootElement.TryGetProperty("runtime_directory", out var runtime))
+                RuntimeInstaller.RegisterDesktop(runtime.GetString()!, desktopPath);
+            RuntimeInstaller.LaunchDesktop(desktopPath);
+        });
         SetStatus("已打开官方桌面。如果它之前就在运行，请完全退出后重开，配置才会生效。", false);
-        return Task.CompletedTask;
     }
     private async Task DisableAsync()
     {
-        SetBusy(true);
-        try
-        {
-            await RuntimeModeInstaller.DisableAsync();
-            SetStatus("已停用代理并恢复官方版。请完全退出桌面后重新打开；旧文件已保留，不影响使用。", false);
-        }
-        finally { SetBusy(false); }
+        SetStatus("正在停用代理并恢复官方 CLI…", false);
+        await Task.Run(RuntimeModeInstaller.DisableAsync);
+        SetStatus("已停用代理并恢复官方版。请完全退出桌面后重新打开；旧文件已保留，不影响使用。", false);
     }
 
-    private void ShowLicenses()
+    private async Task ShowLicensesAsync()
     {
         try
         {
+            var licenseText = await Task.Run(RuntimeInstaller.LicenseText);
             using var form = new Form { Text = "许可与源码", Width = 800, Height = 620, StartPosition = FormStartPosition.CenterParent };
-            var text = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, Dock = DockStyle.Fill, Text = RuntimeInstaller.LicenseText(), Font = new Font("Consolas", 9F) };
+            var text = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, Dock = DockStyle.Fill, Text = licenseText, Font = new Font("Consolas", 9F) };
             var export = new Button { Text = "导出许可与源码", Dock = DockStyle.Bottom, Height = 42 };
             export.Click += (_, _) =>
             {

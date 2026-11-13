@@ -62,10 +62,7 @@ internal static class Program
         try { await RuntimeModeInstaller.ApplyAsync(mode, desktop, runtime); }
         catch
         {
-            RuntimeModeInstaller.Restore(saved);
-            Environment.SetEnvironmentVariable("CODEX_CLI_PATH", selectedCli, EnvironmentVariableTarget.User);
-            Environment.SetEnvironmentVariable("CODEX_CLI_PATH", oldProcess, EnvironmentVariableTarget.Process);
-            RuntimeInstaller.BroadcastEnvironment();
+            RuntimeModeInstaller.RestoreConfiguration(saved, selectedCli, oldProcess);
             throw;
         }
         finally { foreach (var bytes in saved.Values) if (bytes is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }

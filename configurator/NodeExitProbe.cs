@@ -8,9 +8,10 @@ namespace CodexProxySetup;
 
 internal static class NodeExitProbe
 {
-    internal static async Task<string> GetIpv4Async(NodeItem selected)
+    internal static async Task<string> GetIpv4Async(NodeItem selected, IProgress<string>? progress = null)
     {
-        var runtime = await RuntimeInstaller.InstallAsync(new Progress<string>(_ => { }));
+        progress?.Report("正在检查节点检测组件…");
+        var runtime = await RuntimeInstaller.InstallAsync(progress ?? new Progress<string>(_ => { }));
         var probeRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "CodexProxy", "NodeProbes");
         PrivateStore.SecureDirectory(probeRoot);
@@ -19,6 +20,7 @@ internal static class NodeExitProbe
         Process? process = null;
         try
         {
+            progress?.Report("正在准备独立节点检测环境…");
             using var reservation = new TcpListener(IPAddress.Loopback, 0);
             reservation.Start();
             var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
@@ -48,6 +50,7 @@ internal static class NodeExitProbe
             start.ArgumentList.Add(configPath);
             reservation.Stop();
             process = Process.Start(start) ?? throw new InvalidOperationException("节点检测组件未能启动。");
+            progress?.Report("正在等待节点检测代理启动…");
             await WaitForProxyAsync(process, port);
 
             using var handler = new HttpClientHandler
@@ -63,6 +66,7 @@ internal static class NodeExitProbe
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
             try
             {
+                progress?.Report("正在通过所选节点查询出口 IPv4…");
                 using var response = await client.GetAsync("https://v4.api.ipinfo.io/ip", HttpCompletionOption.ResponseContentRead);
                 if (!response.IsSuccessStatusCode)
                     throw new InvalidOperationException($"节点出口查询返回 HTTP {(int)response.StatusCode}。");

@@ -14,23 +14,23 @@ internal sealed class ConfiguratorBridge
 
     internal ConfiguratorBridge(Form owner) => this.owner = owner;
 
-    internal async Task<object?> DispatchAsync(string method, JsonElement payload) => method switch
+    internal async Task<object?> DispatchAsync(string method, JsonElement payload, IProgress<string>? progress = null) => method switch
     {
-        "loadState" => await LoadStateAsync(),
+        "loadState" => await Task.Run(LoadStateAsync),
         "saveSettings" => await UpdateUiAsync(ui => ui["settings"] = ParsePayload(payload)),
         "saveProfile" => await UpdateUiAsync(ui => SaveProfile(ui, payload)),
         "removeProfile" => await UpdateUiAsync(ui => RemoveProfile(ui, payload.GetString() ?? "")),
-        "chooseDesktop" => ChooseDesktop(),
-        "locateDesktop" => LocateDesktop(),
-        "verifyDesktop" => VerifyDesktop(payload.GetString() ?? ""),
-        "fetchNodes" => await FetchNodesAsync(payload.GetString() ?? ""),
-        "importFile" => await ImportFileAsync(),
-        "importClipboard" => ImportClipboard(),
-        "exportProfile" => ExportProfile(payload),
-        "applyProfile" => await RunExclusiveAsync(() => ApplyProfileAsync(payload)),
-        "disableProxy" => await RunExclusiveAsync(DisableProxyAsync),
-        "uninstallProxy" => await RunExclusiveAsync(UninstallProxyAsync),
-        "getNodeExitIpv4" => await GetNodeExitIpv4Async(payload),
+        "chooseDesktop" => await ChooseDesktopAsync(),
+        "locateDesktop" => await Task.Run(LocateDesktop),
+        "verifyDesktop" => await Task.Run(() => VerifyDesktop(payload.GetString() ?? "")),
+        "fetchNodes" => await FetchNodesAsync(payload.GetString() ?? "", progress),
+        "importFile" => await ImportFileAsync(progress),
+        "importClipboard" => await ImportClipboardAsync(),
+        "exportProfile" => await ExportProfileAsync(payload, progress),
+        "applyProfile" => await RunExclusiveAsync(() => Task.Run(() => ApplyProfileAsync(payload, progress))),
+        "disableProxy" => await RunExclusiveAsync(() => Task.Run(DisableProxyAsync)),
+        "uninstallProxy" => await RunExclusiveAsync(() => Task.Run(UninstallProxyAsync)),
+        "getNodeExitIpv4" => await RunExclusiveAsync(() => Task.Run(() => GetNodeExitIpv4Async(payload, progress))),
         _ => throw new InvalidOperationException("不支持的界面操作。")
     };
 
@@ -182,12 +182,13 @@ internal sealed class ConfiguratorBridge
         if (ui["profiles"] is null) ui["profiles"] = profiles;
     }
 
-    private string? ChooseDesktop()
+    private async Task<string?> ChooseDesktopAsync()
     {
         using var dialog = new OpenFileDialog { Title = "选择官方桌面 ChatGPT.exe", Filter = "官方桌面|ChatGPT.exe", CheckFileExists = true };
         if (dialog.ShowDialog(owner) != DialogResult.OK) return null;
-        DesktopLocator.Verify(dialog.FileName);
-        return dialog.FileName;
+        var path = dialog.FileName;
+        await Task.Run(() => DesktopLocator.Verify(path));
+        return path;
     }
 
     private static string? LocateDesktop()
@@ -210,10 +211,11 @@ internal sealed class ConfiguratorBridge
         return data;
     }).ToList();
 
-    private static async Task<object> FetchNodesAsync(string input)
+    private static async Task<object> FetchNodesAsync(string input, IProgress<string>? progress)
     {
         if (input.Length > 8192 || !Uri.TryCreate(input, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.UserInfo.Length != 0)
             throw new InvalidOperationException("请输入不含用户名密码的 HTTPS 订阅链接。");
+        progress?.Report("正在连接订阅服务器…");
         using var handler = new HttpClientHandler { AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.All };
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("mihomo/1.19.32 CodexProxySetup/1.0");
@@ -230,28 +232,34 @@ internal sealed class ConfiguratorBridge
             if (data.Length + read > 4 * 1024 * 1024) throw new InvalidOperationException("订阅文件超过 4 MB。");
             await data.WriteAsync(buffer.AsMemory(0, read));
         }
-        return NodesForUi(NodeCatalog.Parse(Encoding.UTF8.GetString(data.ToArray())));
+        progress?.Report("正在解析订阅节点…");
+        var text = Encoding.UTF8.GetString(data.ToArray());
+        return await Task.Run(() => NodesForUi(NodeCatalog.Parse(text)));
     }
 
-    private async Task<object?> ImportFileAsync()
+    private async Task<object?> ImportFileAsync(IProgress<string>? progress)
     {
         using var dialog = new OpenFileDialog { Title = "选择 Clash 配置或节点文件", Filter = "节点配置|*.yaml;*.yml;*.json;*.txt|所有文件|*.*" };
         if (dialog.ShowDialog(owner) != DialogResult.OK) return null;
         if (new FileInfo(dialog.FileName).Length > 4 * 1024 * 1024) throw new InvalidOperationException("配置文件超过 4 MB。");
-        return NodesForUi(NodeCatalog.Parse(await File.ReadAllTextAsync(dialog.FileName)));
+        progress?.Report("正在读取节点文件…");
+        var text = await File.ReadAllTextAsync(dialog.FileName);
+        return await Task.Run(() => NodesForUi(NodeCatalog.Parse(text)));
     }
 
-    private static object ImportClipboard()
+    private static async Task<object> ImportClipboardAsync()
     {
         if (!Clipboard.ContainsText()) throw new InvalidOperationException("剪贴板里没有节点配置。");
-        return NodesForUi(NodeCatalog.Parse(Clipboard.GetText()));
+        var text = Clipboard.GetText(); // Clipboard access stays on the STA UI thread.
+        return await Task.Run(() => NodesForUi(NodeCatalog.Parse(text)));
     }
 
-    private object? ExportProfile(JsonElement payload)
+    private async Task<object?> ExportProfileAsync(JsonElement payload, IProgress<string>? progress)
     {
         using var dialog = new SaveFileDialog { Title = "导出配置", Filter = "JSON 配置|*.json", FileName = "codex-proxy-profile.json", OverwritePrompt = true };
         if (dialog.ShowDialog(owner) != DialogResult.OK) return null;
-        File.WriteAllText(dialog.FileName, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+        progress?.Report("正在写入导出文件…");
+        await File.WriteAllTextAsync(dialog.FileName, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
         return true;
     }
 
@@ -315,14 +323,14 @@ internal sealed class ConfiguratorBridge
         return new NodeItem(dataManual);
     }
 
-    private static async Task<object> ApplyProfileAsync(JsonElement payload)
+    private static async Task<object> ApplyProfileAsync(JsonElement payload, IProgress<string>? progress)
     {
         var profile = payload.GetProperty("profile");
         var desktop = Get(payload, "desktopPath");
         var selected = SelectedNode(profile, out var sourceUrl);
         var installationMode = Get(payload, "installationMode");
         if (installationMode.Length == 0) installationMode = RuntimeModeInstaller.CurrentMode();
-        await ProxyConfiguration.ApplyAsync(selected, sourceUrl, desktop, installationMode, new Progress<string>(_ => { }));
+        await ProxyConfiguration.ApplyAsync(selected, sourceUrl, desktop, installationMode, progress ?? new Progress<string>(_ => { }));
         return (installationMode == RuntimeModeInstaller.Service
             ? "Windows 服务已就绪；请正常重新打开官方桌面。"
             : "已启用「不安装服务」模式。请完全退出并重开桌面，启动时允许管理员授权提示。") + ManagedRuntime.Notice;
@@ -331,7 +339,7 @@ internal sealed class ConfiguratorBridge
     private static async Task<object> DisableProxyAsync()
     {
         await RuntimeModeInstaller.DisableAsync();
-        return true;
+        return "已停用代理并恢复官方 CLI。请完全退出 Codex 桌面后重新打开。";
     }
 
     private static async Task<object> UninstallProxyAsync()
@@ -340,10 +348,10 @@ internal sealed class ConfiguratorBridge
         return true;
     }
 
-    private static async Task<object> GetNodeExitIpv4Async(JsonElement profile)
+    private static async Task<object> GetNodeExitIpv4Async(JsonElement profile, IProgress<string>? progress)
     {
         var node = SelectedNode(profile, out _);
-        return await NodeExitProbe.GetIpv4Async(node);
+        return await NodeExitProbe.GetIpv4Async(node, progress);
     }
 
     private static void BroadcastEnvironment() => SendMessageTimeout(new IntPtr(0xFFFF), 0x001A, IntPtr.Zero, "Environment", 2, 5000, out _);

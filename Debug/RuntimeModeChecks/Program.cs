@@ -33,11 +33,21 @@ if (service is not null)
     Call("ValidateOwned", service);
     Check(true, "current service protected path and owner validation");
 }
+var store = assembly.GetType("CodexProxySetup.PrivateStore", true)!;
+string StoreHome() => (string)store.GetProperty("Home", flags)!.GetValue(null)!;
+var defaultHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
 var testHome = Path.Combine(Path.GetTempPath(), "codex-mode-check-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(Path.Combine(testHome, "dedicated-proxy"));
 Environment.SetEnvironmentVariable("CODEX_HOME", testHome);
+IDisposable? homeScope = null;
 try
 {
+    Check(StoreHome() == defaultHome, "inherited CODEX_HOME does not redirect ordinary configuration");
+    homeScope = (IDisposable)store.GetMethod("UseExplicitHome", flags)!.Invoke(null, new object[] { testHome })!;
+    Check(StoreHome() == testHome, "explicit test scope is isolated before any configuration mutation");
+    using ((IDisposable)store.GetMethod("UseExplicitHome", flags)!.Invoke(null, new object[] { Path.Combine(testHome, "nested") })!)
+        Check(StoreHome() == Path.Combine(testHome, "nested"), "nested explicit home scope");
+    Check(StoreHome() == testHome, "nested scope restores previous home");
     var settingsPath = Path.Combine(testHome, "dedicated-proxy", "settings.json");
     File.WriteAllText(settingsPath, "{\"enabled\":false,\"mode\":\"node\",\"proxy_port\":45678,\"proxy_password\":\"fixture-only\",\"dns_nameservers\":[\"https://fixture.invalid/dns-query\"],\"dns_bootstrap\":[\"192.0.2.1\"]}");
     var original = File.ReadAllBytes(settingsPath);
@@ -53,6 +63,36 @@ try
     File.WriteAllText(Path.Combine(testHome, "dedicated-proxy", "configurator.json"), "{}");
     Call("Restore", saved);
     Check(File.ReadAllBytes(settingsPath).SequenceEqual(original) && !File.Exists(Path.Combine(testHome, "dedicated-proxy", "configurator.json")), "rollback exact bytes and remove newly created metadata");
+
+    var order = new List<int>();
+    Action[] rollbackSteps = { () => { order.Add(1); throw new IOException("fixture failure"); }, () => order.Add(2) };
+    try { Call("RollbackSteps", (object)rollbackSteps); throw new Exception("rollback failure was hidden"); }
+    catch (TargetInvocationException e) when (e.InnerException is InvalidOperationException)
+    { Check(order.SequenceEqual(new[] { 1, 2 }), "failed rollback step does not block remaining recovery"); }
+    var blockedPath = Path.Combine(testHome, "dedicated-proxy", "restore-blocked.json");
+    var laterPath = Path.Combine(testHome, "dedicated-proxy", "restore-later.json");
+    Directory.CreateDirectory(blockedPath);
+    try
+    {
+        var faultedSnapshot = new Dictionary<string, byte[]?> { ["restore-blocked.json"] = new byte[] { 123, 125 }, ["restore-later.json"] = new byte[] { 123, 125 } };
+        try { Call("Restore", faultedSnapshot); throw new Exception("blocked restore accepted"); }
+        catch (TargetInvocationException e) when (e.InnerException is InvalidOperationException)
+        { Check(File.Exists(laterPath), "restore attempts later files after an earlier file fails"); }
+    }
+    finally { Directory.Delete(blockedPath); }
+    foreach (var damaged in new[] { "{broken", "null", "[]" })
+    {
+        File.WriteAllText(settingsPath, damaged);
+        try { Call("SetEnabled", true, "node"); throw new Exception("damaged settings silently replaced on enable"); }
+        catch (TargetInvocationException e) when (e.InnerException is System.Text.Json.JsonException or InvalidOperationException) { }
+        Check(File.ReadAllText(settingsPath) == damaged, "enable preserves damaged settings for inspection");
+        Call("SetEnabled", false, null);
+        using var disabled = JsonDocument.Parse(File.ReadAllBytes(settingsPath));
+        Check(!disabled.RootElement.GetProperty("enabled").GetBoolean() &&
+            Directory.EnumerateFiles(Path.GetDirectoryName(settingsPath)!, "settings.invalid-*.bak").Any(path => File.ReadAllText(path) == damaged),
+            "disable backs up damaged settings and writes a disabled state");
+    }
+    File.WriteAllBytes(settingsPath, original);
 
     var managed = assembly.GetType("CodexProxySetup.ManagedRuntime", true)!;
     object? Manage(string method, params object?[] args) => managed.GetMethod(method, flags)!.Invoke(null, args);
@@ -102,8 +142,10 @@ try
 }
 finally
 {
+    homeScope?.Dispose();
     Environment.SetEnvironmentVariable("CODEX_HOME", beforeHome);
     // Only this freshly created, absolute temporary directory is removed.
     Directory.Delete(testHome, true);
 }
+Check(StoreHome() == defaultHome, "explicit scope restores the default user home");
 Console.WriteLine($"Runtime mode checks: {passed} passed; service mutations: 0");

@@ -29,7 +29,8 @@ using (var archive = ZipFile.OpenRead(Path.Combine(assets, "runtime.zip")))
     var requiredFiles = new[] { "codex.exe", "codex-code-mode-host.exe", "codex-windows-sandbox-setup.exe",
         "codex-windows-sandbox-service.exe", "codex-command-runner.exe", "codex-mihomo.exe",
         "codex-proxy-service.exe", "ProxyBridge.dll", "WinDivert.dll", "WinDivert64.sys",
-        "codex-dedicated-proxy.distribution" }.ToHashSet(StringComparer.Ordinal);
+        "codex-dedicated-proxy.distribution", "codex-package.json", "codex-path/rg.exe",
+        "codex-resources/codex-command-runner.exe", "codex-resources/codex-windows-sandbox-setup.exe" }.ToHashSet(StringComparer.Ordinal);
     runtimeComponents = requiredFiles.Count;
     if (archive.Entries.Count != requiredFiles.Count || !requiredFiles.SetEquals(files.Keys) ||
         !requiredFiles.SetEquals(archive.Entries.Select(entry => entry.FullName)))
@@ -40,7 +41,11 @@ using (var archive = ZipFile.OpenRead(Path.Combine(assets, "runtime.zip")))
         throw new InvalidDataException("Runtime bundle id mismatch");
     foreach (var entry in archive.Entries)
     {
-        if (!files.TryGetValue(entry.FullName, out var expected) || Path.GetFileName(entry.FullName) != entry.FullName)
+            var nestedAllowed = entry.FullName is "codex-path/rg.exe"
+                or "codex-resources/codex-command-runner.exe"
+                or "codex-resources/codex-windows-sandbox-setup.exe";
+            if (!files.TryGetValue(entry.FullName, out var expected) ||
+                (!nestedAllowed && Path.GetFileName(entry.FullName) != entry.FullName))
             throw new InvalidDataException("Unexpected runtime file");
         using (var input = entry.Open())
             if (Hash(input) != expected) throw new InvalidDataException("Runtime hash mismatch");

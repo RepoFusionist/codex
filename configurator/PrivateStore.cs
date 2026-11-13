@@ -15,8 +15,27 @@ internal static class PrivateStore
         WriteIndented = true
     };
 
-    internal static string Home => Environment.GetEnvironmentVariable("CODEX_HOME") is { Length: > 0 } home
-        ? Path.GetFullPath(home) : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+    // Match the dedicated CLI: ordinary user configuration always belongs to
+    // the default profile directory, even when CODEX_HOME was inherited.
+    private static readonly AsyncLocal<string?> explicitHome = new();
+    internal static string DefaultHome => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) is { Length: > 0 } profile
+        ? Path.Combine(profile, ".codex") : throw new InvalidOperationException("无法定位当前用户的配置目录。");
+    internal static string Home => explicitHome.Value ?? DefaultHome;
+
+    // Only explicit internal operations and isolated tests may select another
+    // directory. Ambient environment variables never select this scope.
+    internal static IDisposable UseExplicitHome(string home)
+    {
+        if (!Path.IsPathFullyQualified(home)) throw new InvalidOperationException("配置目录必须是绝对路径。");
+        var previous = explicitHome.Value;
+        explicitHome.Value = Path.GetFullPath(home);
+        return new HomeScope(previous);
+    }
+
+    private sealed class HomeScope(string? previous) : IDisposable
+    {
+        public void Dispose() => explicitHome.Value = previous;
+    }
     internal static string DirectoryPath => Path.Combine(Home, "dedicated-proxy");
 
     internal static void SecureDirectory(string path)

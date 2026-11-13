@@ -10,6 +10,19 @@ namespace CodexProxySetup;
 internal static class RuntimeInstaller
 {
     private sealed record Manifest(string BundleId, Dictionary<string, string> Files);
+    // Only canonical helper paths may introduce subdirectories.
+    private static bool IsRuntimeFileName(string name) =>
+        name is "codex-path/rg.exe" or "codex-resources/codex-command-runner.exe" or "codex-resources/codex-windows-sandbox-setup.exe" ||
+        (name.Length > 0 && name is not ("." or "..") && name.IndexOfAny(new[] { '/', '\\', ':' }) < 0 && Path.GetFileName(name) == name);
+
+    private static string ExtractionPath(string directory, string name)
+    {
+        if (!IsRuntimeFileName(name)) throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
+        var path = Path.Combine(directory, name);
+        ManagedRuntime.AssertNoLinks(path);
+        System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        return path;
+    }
     private static Stream Resource(string name) => Assembly.GetExecutingAssembly().GetManifestResourceStream(name)
         ?? throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
 
@@ -44,11 +57,11 @@ internal static class RuntimeInstaller
         var index = 0;
         foreach (var (name, expected) in manifest.Files)
         {
-            if (Path.GetFileName(name) != name || name.Contains(':')) throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
+            if (!IsRuntimeFileName(name)) throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
             var entry = zip.GetEntry(name) ?? throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
             if (entry.Length > 600 * 1024 * 1024) throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
             progress.Report($"安装运行组件 {++index}/{manifest.Files.Count}…");
-            var path = Path.Combine(staging, name);
+            var path = ExtractionPath(staging, name);
             await using (var input = entry.Open())
             await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 131072, true))
                 await input.CopyToAsync(output);
@@ -68,7 +81,7 @@ internal static class RuntimeInstaller
         ManagedRuntime.AssertNoLinks(directory);
         foreach (var (name, hash) in manifest.Files)
         {
-            if (Path.GetFileName(name) != name || name.Contains(':')) throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
+            if (!IsRuntimeFileName(name)) throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
             ManagedRuntime.AssertNoLinks(Path.Combine(directory, name));
             if (!await HashMatchesAsync(Path.Combine(directory, name), hash))
                 throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
@@ -102,10 +115,10 @@ internal static class RuntimeInstaller
         using var zip = new ZipArchive(zipStream, ZipArchiveMode.Read);
         foreach (var (name, hash) in manifest.Files)
         {
-            if (Path.GetFileName(name) != name || name.Contains(':')) throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
+            if (!IsRuntimeFileName(name)) throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
             var entry = zip.GetEntry(name) ?? throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
             if (entry.Length > 600 * 1024 * 1024) throw new InvalidOperationException("安装文件不完整或已损坏，请重新下载正式版配置器。");
-            var path = Path.Combine(runtime, name);
+            var path = ExtractionPath(runtime, name);
             await using (var input = entry.Open())
             await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 131072, true))
                 await input.CopyToAsync(output);
@@ -150,13 +163,25 @@ internal static class RuntimeInstaller
     /// </remarks>
     internal static void ClearCliOverride()
     {
-        Environment.SetEnvironmentVariable("CODEX_CLI_PATH", null, EnvironmentVariableTarget.User);
-        if (Environment.GetEnvironmentVariable("CODEX_CLI_PATH", EnvironmentVariableTarget.User) is not null)
-            throw new InvalidOperationException("无法恢复官方命令行设置，请重启电脑后再试。");
-        Environment.SetEnvironmentVariable("CODEX_CLI_PATH", null, EnvironmentVariableTarget.Process);
-        if (Environment.GetEnvironmentVariable("CODEX_CLI_PATH", EnvironmentVariableTarget.Process) is not null)
-            throw new InvalidOperationException("无法恢复官方命令行设置，请重启电脑后再试。");
-        BroadcastEnvironment();
+        SetCliOverride(null, null);
+    }
+
+    internal static void SetCliOverride(string? user, string? process)
+    {
+        var failures = new List<Exception>();
+        // Attempt both scopes and broadcast even when one scope cannot be written.
+        foreach (var (scope, value) in new[] { (EnvironmentVariableTarget.User, user), (EnvironmentVariableTarget.Process, process) })
+            try
+            {
+                Environment.SetEnvironmentVariable("CODEX_CLI_PATH", value, scope);
+                if (Environment.GetEnvironmentVariable("CODEX_CLI_PATH", scope) != value)
+                    throw new IOException("CLI selection verification failed");
+            }
+            catch (Exception error) { failures.Add(error); }
+        try { BroadcastEnvironment(); }
+        catch (Exception error) { failures.Add(error); }
+        if (failures.Count != 0)
+            throw new InvalidOperationException("无法完整更新 CLI 指向，请检查用户环境变量权限后重试。", new AggregateException(failures));
     }
 
     internal static void BroadcastEnvironment() =>

@@ -131,14 +131,8 @@ pub fn run_main(args: Args) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .map(|home| PathBuf::from(home).join(".codex"))
-        })
-        .context("cannot locate Codex home")?;
+    let home = codex_dedicated_proxy::user_codex_home()
+        .context("cannot locate the default Codex home")?;
     let _dedicated_proxy = runtime
         .block_on(codex_dedicated_proxy::start_service_if_enabled(&home))
         .context("dedicated proxy could not start; upstream requests were not sent directly")?;
