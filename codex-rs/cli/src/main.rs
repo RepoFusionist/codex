@@ -39,6 +39,7 @@ use codex_utils_cli::SharedCliOptions;
 use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::io::Write;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use supports_color::Stream;
@@ -1053,6 +1054,54 @@ fn main() -> anyhow::Result<()> {
     })
 }
 
+/// Use the official per-user model snapshot as the custom distribution's
+/// default catalog. The bundled catalog is a compile-time fallback and can
+/// contain retired models while the official desktop has already refreshed
+/// `models_cache.json`.
+fn inject_official_model_catalog_override(
+    config_overrides: &mut CliConfigOverrides,
+    official_home: &Path,
+) {
+    let has_cli_override = config_overrides.raw_overrides.iter().any(|raw| {
+        raw.split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "model_catalog_json")
+    });
+    if has_cli_override {
+        return;
+    }
+
+    let user_config_path = official_home.join("config.toml");
+    if std::fs::read_to_string(&user_config_path)
+        .ok()
+        .and_then(|contents| toml::from_str::<toml::Value>(&contents).ok())
+        .and_then(|config| config.get("model_catalog_json").cloned())
+        .is_some()
+    {
+        return;
+    }
+
+    let cache_path = official_home.join("models_cache.json");
+    let Ok(contents) = std::fs::read_to_string(&cache_path) else {
+        return;
+    };
+    let Ok(cache) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return;
+    };
+    let Some(models) = cache.get("models").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    if models.is_empty() {
+        return;
+    }
+
+    let value = toml::Value::String(cache_path.to_string_lossy().into_owned());
+    // Keep an explicitly supplied `-c model_catalog_json=...` ahead of this
+    // generated default if command-line overrides are later merged.
+    config_overrides
+        .raw_overrides
+        .insert(0, format!("model_catalog_json={value}"));
+}
+
 async fn dispatch_cli(
     arg0_paths: Arg0DispatchPaths,
     remote_control_disabled: bool,
@@ -1068,13 +1117,12 @@ async fn dispatch_cli(
     let uses_official_config = codex_dedicated_proxy::custom_distribution()
         && !matches!(&subcommand, Some(Subcommand::Proxy(_)));
     if uses_official_config {
-        if let Some(official_home) = codex_dedicated_proxy::official_codex_home() {
-            // This runs before any config or proxy worker is started. The
-            // internal `proxy` commands are excluded above because protected
-            // service workers may intentionally carry their own environment.
-            unsafe { std::env::set_var("CODEX_HOME", official_home) };
-        }
-        append_official_model_catalog_override(&mut root_config_overrides);
+        let official_home = codex_dedicated_proxy::official_codex_home()
+            .ok_or_else(|| anyhow::anyhow!("cannot locate the default Codex home"))?;
+        // Match the configurator before any config or proxy worker is started.
+        // Internal `proxy` commands retain their explicitly supplied service home.
+        unsafe { std::env::set_var("CODEX_HOME", &official_home) };
+        inject_official_model_catalog_override(&mut root_config_overrides, &official_home);
     }
     // Retain the launch target through TUI exit, even if a launcher changes selection.
     let daemon_cli_executable = arg0_paths
@@ -2023,28 +2071,6 @@ async fn dispatch_cli(
     Ok(None)
 }
 
-fn append_official_model_catalog_override(root_config_overrides: &mut CliConfigOverrides) {
-    let Some(path) = codex_dedicated_proxy::official_model_catalog_path() else {
-        return;
-    };
-
-    // A direct `-c model_catalog_json=...` remains an explicit debugging
-    // choice. The automatic bridge only supplies the default when the command
-    // line did not already select a catalog.
-    let has_explicit_catalog = root_config_overrides.raw_overrides.iter().any(|raw| {
-        raw.split_once('=')
-            .is_some_and(|(key, _)| key.trim() == "model_catalog_json")
-    });
-    if has_explicit_catalog {
-        return;
-    }
-
-    let value = toml::Value::String(path.to_string_lossy().into_owned());
-    root_config_overrides
-        .raw_overrides
-        .push(format!("model_catalog_json={value}"));
-}
-
 fn profile_v2_for_subcommand<'a>(
     interactive: &'a TuiCli,
     subcommand: &Subcommand,
@@ -2881,6 +2907,67 @@ mod tests {
     use codex_protocol::ThreadId;
     use codex_tui::TokenUsage;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn custom_distribution_injects_official_model_cache_as_default() {
+        let home = tempfile::tempdir().expect("temporary Codex home");
+        let cache_path = home.path().join("models_cache.json");
+        std::fs::write(&cache_path, r#"{"models":[{"slug":"gpt-6.1-terra"}]}"#)
+            .expect("write model cache");
+
+        let mut overrides = CliConfigOverrides::default();
+        inject_official_model_catalog_override(&mut overrides, home.path());
+
+        let parsed = overrides
+            .parse_overrides()
+            .expect("parse generated override");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "model_catalog_json");
+        assert_eq!(
+            parsed[0].1,
+            toml::Value::String(cache_path.to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn custom_distribution_does_not_override_explicit_model_catalog() {
+        let home = tempfile::tempdir().expect("temporary Codex home");
+        std::fs::write(
+            home.path().join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-6.1-terra"}]}"#,
+        )
+        .expect("write model cache");
+
+        let mut overrides = CliConfigOverrides {
+            raw_overrides: vec!["model_catalog_json=\"explicit.json\"".to_string()],
+        };
+        inject_official_model_catalog_override(&mut overrides, home.path());
+
+        assert_eq!(
+            overrides.raw_overrides,
+            vec!["model_catalog_json=\"explicit.json\"".to_string()]
+        );
+    }
+
+    #[test]
+    fn custom_distribution_does_not_override_user_model_catalog() {
+        let home = tempfile::tempdir().expect("temporary Codex home");
+        std::fs::write(
+            home.path().join("config.toml"),
+            "model_catalog_json = \"custom.json\"\n",
+        )
+        .expect("write user config");
+        std::fs::write(
+            home.path().join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-6.1-terra"}]}"#,
+        )
+        .expect("write model cache");
+
+        let mut overrides = CliConfigOverrides::default();
+        inject_official_model_catalog_override(&mut overrides, home.path());
+
+        assert!(overrides.raw_overrides.is_empty());
+    }
 
     #[test]
     fn interactive_tui_future_stays_bounded() {
