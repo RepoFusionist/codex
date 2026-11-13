@@ -203,6 +203,27 @@ fn default_codex_home() -> Option<PathBuf> {
         })
 }
 
+/// Returns the per-user Codex home used by the official desktop installation.
+///
+/// The dedicated distribution can receive a process-local `CODEX_HOME` while
+/// it is preparing or running its protected proxy service. That path is not
+/// the user's official configuration home, so callers that need to mirror the
+/// official CLI must resolve this path from the user profile explicitly.
+pub fn official_codex_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let profile = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let profile = std::env::var_os("HOME");
+
+    profile.map(|value| PathBuf::from(value).join(".codex"))
+}
+
+/// Returns the official model cache when it is available.
+pub fn official_model_catalog_path() -> Option<PathBuf> {
+    let path = official_codex_home()?.join("models_cache.json");
+    path.is_file().then_some(path)
+}
+
 /// Convenience wrapper around [`proxy_endpoint`] for standalone processes.
 pub fn configured_proxy_endpoint() -> Option<String> {
     proxy_endpoint(&default_codex_home()?)
