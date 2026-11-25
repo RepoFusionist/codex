@@ -244,7 +244,7 @@ impl VpsProfile {
             Value::String("chrome".into()),
         );
         node.insert(Value::String("network".into()), Value::String("ws".into()));
-        node.insert(Value::String("udp".into()), Value::Bool(false));
+        node.insert(Value::String("udp".into()), Value::Bool(true));
 
         let mut headers = Mapping::new();
         headers.insert(
@@ -428,10 +428,10 @@ fn read_private(path: &Path) -> Result<Vec<u8>> {
 
 pub(super) fn unprotect(bytes: &[u8]) -> Result<Vec<u8>> {
     if let Ok(envelope) = serde_json::from_slice::<ProtectedEnvelope>(bytes) {
-        if envelope.format != "codex-dpapi-v1" { bail!("unsupported protected proxy configuration"); }
+        if envelope.format != "codex-dpapi-v1" && envelope.format != "codex-dpapi-machine-v1" { bail!("unsupported protected proxy configuration"); }
         let encrypted = base64::engine::general_purpose::STANDARD.decode(envelope.data)
             .map_err(|_| anyhow::anyhow!("invalid protected proxy configuration"))?;
-        return crypt(&encrypted, false);
+        return crypt(&encrypted, false, false);
     }
     // Read existing private JSON without changing the active installation.
     Ok(bytes.to_vec())
@@ -440,21 +440,27 @@ pub(super) fn unprotect(bytes: &[u8]) -> Result<Vec<u8>> {
 pub(super) fn protect(bytes: &[u8]) -> Result<Vec<u8>> {
     #[cfg(windows)]
     { serde_json::to_vec(&ProtectedEnvelope { format: "codex-dpapi-v1".into(),
-        data: base64::engine::general_purpose::STANDARD.encode(crypt(bytes, true)?) }).map_err(Into::into) }
+        data: base64::engine::general_purpose::STANDARD.encode(crypt(bytes, true, false)?) }).map_err(Into::into) }
     #[cfg(not(windows))]
     { Ok(bytes.to_vec()) }
 }
 
-fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+#[cfg(windows)]
+pub(super) fn protect_machine(bytes: &[u8]) -> Result<Vec<u8>> {
+    serde_json::to_vec(&ProtectedEnvelope { format: "codex-dpapi-machine-v1".into(),
+        data: base64::engine::general_purpose::STANDARD.encode(crypt(bytes, true, true)?) }).map_err(Into::into)
+}
+
+fn crypt(bytes: &[u8], encrypt: bool, machine: bool) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData,
-            CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN};
+            CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPTPROTECT_LOCAL_MACHINE};
         let input = CRYPT_INTEGER_BLOB { cbData: bytes.len().try_into()?, pbData: bytes.as_ptr().cast_mut() };
         let mut output: CRYPT_INTEGER_BLOB = unsafe { std::mem::zeroed() };
         let result = unsafe { if encrypt {
             CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(),
-                std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+                std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN | if machine { CRYPTPROTECT_LOCAL_MACHINE } else { 0 }, &mut output)
         } else {
             CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
                 std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
@@ -465,7 +471,7 @@ fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
         Ok(value)
     }
     #[cfg(not(windows))]
-    { let _ = (bytes, encrypt); bail!("protected proxy configuration requires Windows"); }
+    { let _ = (bytes, encrypt, machine); bail!("protected proxy configuration requires Windows"); }
 }
 
 pub fn node_profile(home: &Path) -> Result<Mapping> {
@@ -876,7 +882,11 @@ fn sanitize_node(mut node: Mapping) -> Result<Mapping> {
         node.remove(Value::String(field.into()));
     }
     node.insert(Value::String("name".into()), Value::String("CODEX".into()));
-    node.insert(Value::String("udp".into()), Value::Bool(false));
+    // The dedicated policy attempts UDP through the selected node. Previous
+    // versions forcibly cached udp=false, so normalize cached nodes as well as
+    // new imports. HTTP has no UDP transport; the kernel's terminal REJECT rule
+    // must catch it instead of Mihomo's implicit DIRECT fallback.
+    node.insert(Value::String("udp".into()), Value::Bool(kind != "http"));
     Ok(node)
 }
 
@@ -898,7 +908,7 @@ mod tests {
         assert!(!node.contains_key(Value::String("dialer-proxy".into())));
         assert_eq!(
             node.get(Value::String("udp".into())).unwrap().as_bool(),
-            Some(false)
+            Some(true)
         );
     }
     #[test]
@@ -917,9 +927,20 @@ mod tests {
         );
         assert_eq!(
             node.get(Value::String("udp".into())).unwrap().as_bool(),
-            Some(false)
+            Some(true)
         );
     }
+    #[test]
+    fn legacy_udp_flag_is_repaired_but_http_cannot_enable_udp() {
+        let mut legacy = parse_subscription(NODE.as_bytes()).unwrap();
+        legacy.insert(Value::String("udp".into()), Value::Bool(false));
+        let repaired = sanitize_node(legacy).unwrap();
+        assert_eq!(repaired.get(Value::String("udp".into())).and_then(Value::as_bool), Some(true));
+
+        let http = parse_subscription(b"proxies:\n- type: http\n  server: example.invalid\n  port: 8080\n  udp: true\n").unwrap();
+        assert_eq!(http.get(Value::String("udp".into())).and_then(Value::as_bool), Some(false));
+    }
+
     #[test]
     fn imports_one_base64_trojan_share_link() {
         let link = "trojan://password@example.com:443?security=tls&type=ws&sni=example.com&host=example.com&path=%2Fcodex&fp=chrome#single";

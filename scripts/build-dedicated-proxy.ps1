@@ -1,8 +1,9 @@
-param(
-    [ValidateSet('Check', 'Test', 'KernelTest', 'RouteTest', 'Release')][string]$Stage = 'Release',
+﻿param(
+    [ValidateSet('Check', 'Test', 'KernelTest', 'RouteTest', 'Dev', 'Release')][string]$Stage = 'Release',
     [string]$CorePath = '',
     [string]$BuildProxy = '',
     [string]$RegistryBridge = '',
+    [string]$CargoConfigPath = '',
     [string]$TargetDirectory = '',
     [string]$OutputDirectory = '',
     [string]$RgPath = '',
@@ -15,7 +16,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 # No machine-specific default: every caller must pass a pinned Mihomo executable.
-if ($Stage -eq 'Release' -and -not $CorePath) { throw 'Pass -CorePath with a pinned Mihomo executable.' }
+if ($Stage -in @('Dev', 'Release') -and -not $CorePath) { throw 'Pass -CorePath with a pinned Mihomo executable.' }
 
 # Collapse duplicate-cased environment variables (http_proxy vs HTTP_PROXY, https_proxy vs
 # HTTPS_PROXY). Windows environment names are case-insensitive; importing a batch environment
@@ -28,13 +29,16 @@ foreach ($proxyPair in @(
     )) {
     $lower = $proxyPair[0]
     $upper = $proxyPair[1]
-    $lowerValue = [Environment]::GetEnvironmentVariable($lower, 'Process')
-    $upperValue = [Environment]::GetEnvironmentVariable($upper, 'Process')
-    if ($null -ne $lowerValue -and $null -ne $upperValue) {
+    $proxyValue = [Environment]::GetEnvironmentVariable($upper, 'Process')
+    if ($null -eq $proxyValue) {
+        $proxyValue = [Environment]::GetEnvironmentVariable($lower, 'Process')
+    }
+    if ($null -ne $proxyValue) {
+        # Both names refer to the same Windows variable. Preserve its value before
+        # removing either spelling, then restore exactly one canonical entry.
         [Environment]::SetEnvironmentVariable($lower, $null, 'Process')
-    } elseif ($null -ne $lowerValue) {
-        [Environment]::SetEnvironmentVariable($upper, $lowerValue, 'Process')
-        [Environment]::SetEnvironmentVariable($lower, $null, 'Process')
+        [Environment]::SetEnvironmentVariable($upper, $null, 'Process')
+        [Environment]::SetEnvironmentVariable($upper, $proxyValue, 'Process')
     }
 }
 
@@ -49,6 +53,13 @@ function Write-Utf8NoBom {
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $workspaceRoot = Split-Path $repoRoot -Parent
+$workspaceManifest = Get-Content -LiteralPath (Join-Path $repoRoot 'codex-rs\Cargo.toml') -Raw -Encoding UTF8
+$packageSection = [regex]::Match($workspaceManifest, '(?ms)^\[workspace\.package\]\s*\r?\n(.*?)(?=^\[|\z)').Groups[1].Value
+$versionMatch = [regex]::Match($packageSection, '(?m)^version\s*=\s*"([^"]+)"')
+if (!$versionMatch.Success) { throw 'Cannot resolve the workspace release version.' }
+$distributionVersion = $versionMatch.Groups[1].Value
+$env:STABLE_GIT_COMMIT = (& git -C $repoRoot rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $env:STABLE_GIT_COMMIT -notmatch '^[0-9a-f]{40}$') { throw 'Cannot resolve the source commit.' }
 $voiceEnabled = [bool]$VoicePackageDirectory
 $voiceTarget = 'x86_64-pc-windows-msvc'
 $voicePackageRoot = $null
@@ -110,7 +121,7 @@ if ($voiceEnabled) {
         }
     }
 }
-if ($Stage -eq 'Release') {
+if ($Stage -in @('Dev', 'Release')) {
     if ($RgPath) {
         $rgSource = [IO.Path]::GetFullPath($RgPath)
     } elseif ($voicePackageRoot) {
@@ -129,7 +140,7 @@ if ($Stage -eq 'Release') {
 if ($TargetDirectory) {
     $env:CARGO_TARGET_DIR = [IO.Path]::GetFullPath($TargetDirectory)
 } else {
-    $env:CARGO_TARGET_DIR = Join-Path $repoRoot 'codex-rs\target'
+    $env:CARGO_TARGET_DIR = Join-Path $workspaceRoot 'runtime\compile-target'
 }
 if ($FreshBuild) {
     if (Test-Path -LiteralPath $env:CARGO_TARGET_DIR) {
@@ -150,7 +161,18 @@ $env:TEMP = $buildTemporaryDirectory
 $env:TMP = $buildTemporaryDirectory
 $env:RUSTUP_HOME = Join-Path $toolchainRoot 'rustup-clean'
 $env:CARGO_HOME = Join-Path $toolchainRoot 'cargo'
-$rustBin = Join-Path $env:RUSTUP_HOME 'toolchains\1.95.0-x86_64-pc-windows-msvc\bin'
+$rustToolchainFile = Join-Path $repoRoot 'codex-rs\rust-toolchain.toml'
+$rustToolchainText = Get-Content -LiteralPath $rustToolchainFile -Raw -Encoding UTF8
+if ($rustToolchainText -notmatch '(?m)^channel\s*=\s*"(\d+\.\d+\.\d+)"\s*$') {
+    throw 'The project must pin an explicit Rust toolchain version.'
+}
+$rustToolchainVersion = $Matches[1]
+$rustBin = Join-Path $env:RUSTUP_HOME ("toolchains\{0}-x86_64-pc-windows-msvc\bin" -f $rustToolchainVersion)
+foreach ($rustTool in @('cargo.exe', 'rustc.exe')) {
+    if (!(Test-Path -LiteralPath (Join-Path $rustBin $rustTool) -PathType Leaf)) {
+        throw ("Missing project Rust {0} toolchain: {1}" -f $rustToolchainVersion, $rustTool)
+    }
+}
 $env:PATH = $rustBin + ';' + (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
 $env:RUSTC = Join-Path $rustBin 'rustc.exe'
 $env:CARGO_HTTP_MULTIPLEXING = 'false'
@@ -206,7 +228,7 @@ $rustyV8VersionKey = $rustyV8Version.Replace('.', '_')
 $rustyV8Target = 'x86_64-pc-windows-msvc'
 $rustyV8Profile = 'ptrcomp_sandbox_release'
 $rustyV8BaseUrl = "https://github.com/openai/codex/releases/download/rusty-v8-v$rustyV8Version"
-$rustyV8Cache = Join-Path $toolchainRoot 'rusty-v8'
+$rustyV8Cache = Join-Path (Join-Path $toolchainRoot 'rusty-v8') $rustyV8Version
 New-Item -ItemType Directory -Path $rustyV8Cache -Force | Out-Null
 
 function Save-RemoteArtifact {
@@ -215,6 +237,7 @@ function Save-RemoteArtifact {
         [Parameter(Mandatory = $true)][string]$Destination,
         [string]$Proxy
     )
+    if ($Offline) { throw "Offline build is missing a cached Rusty V8 artifact: $([IO.Path]::GetFileName($Destination))" }
     $temporary = "$Destination.download"
     $request = @{
         Uri = $Uri
@@ -282,6 +305,17 @@ if (Test-Path -LiteralPath (Join-Path $localSdk 'um\x64\kernel32.Lib')) {
     $sdkIncludes = @('um', 'shared', 'ucrt', 'winrt') | ForEach-Object { Join-Path $sdkIncludeRoot $_ }
     $env:INCLUDE = ($sdkIncludes -join ';') + ';' + $env:INCLUDE
 }
+$hasVolatileAccessLibrary = $false
+foreach ($libraryDirectory in ($env:LIB -split ';')) {
+    if ([string]::IsNullOrWhiteSpace($libraryDirectory)) { continue }
+    if (Test-Path -LiteralPath (Join-Path $libraryDirectory.Trim('"') 'volatileaccessu.lib') -PathType Leaf) {
+        $hasVolatileAccessLibrary = $true
+        break
+    }
+}
+if (!$hasVolatileAccessLibrary) {
+    throw 'Windows SDK volatileaccessu.lib is required. Prepare the workspace SDK with scripts/cache-windows-sdk.cjs.'
+}
 $manifestTool = Get-ChildItem -LiteralPath $localSdk -Recurse -File -Filter 'mt.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($manifestTool) {
     $env:PATH = $manifestTool.Directory.FullName + ';' + $env:PATH
@@ -289,42 +323,50 @@ if ($manifestTool) {
     throw 'Windows SDK mt.exe is required to link manifest-bearing sandbox helpers'
 }
 $nativeOutput = Join-Path $env:CARGO_TARGET_DIR 'native-proxybridge'
-if ($Stage -eq 'Release') {
+if ($Stage -in @('Dev', 'Release')) {
     $nativeSource = Join-Path $repoRoot 'third_party\proxybridge'
     $windivert = Join-Path $workspaceRoot 'third-party\windivert-2.2.2'
     $nativeSources = @('ProxyBridge.c','pb_util.c','pb_process.c','pb_rules.c','pb_proxy.c','pb_dns.c','pb_socks5.c','pb_http.c','pb_conntrack.c','pb_relay.c') |
         ForEach-Object { Join-Path $nativeSource $_ }
     New-Item -ItemType Directory -Path $nativeOutput -Force | Out-Null
     Push-Location $nativeOutput
+    $nativePreference = $ErrorActionPreference
     try {
+        $ErrorActionPreference = 'Continue'
         & cl.exe /nologo /utf-8 /O2 /MT /GS /guard:cf /W3 /D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /DPROXYBRIDGE_EXPORTS /DNDEBUG "/I$windivert" @nativeSources /LD /link /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /CETCOMPAT "/LIBPATH:$windivert" WinDivert.lib ws2_32.lib iphlpapi.lib advapi32.lib "/OUT:$nativeOutput\ProxyBridge.dll"
         if ($LASTEXITCODE -ne 0) { throw 'Dedicated native packet bridge build failed' }
-    } finally { Pop-Location }
+    } finally { $ErrorActionPreference = $nativePreference; Pop-Location }
 }
 Push-Location (Join-Path $repoRoot 'codex-rs')
 try {
     $cargo = Join-Path $rustBin 'cargo.exe'
     $registryArguments = @()
+    if ($CargoConfigPath) { $registryArguments += @('--config', ([IO.Path]::GetFullPath($CargoConfigPath))) }
     if ($Offline) { $registryArguments += '--offline' }
     if ($RegistryBridge) {
         $registryArguments += @('--config', 'source.crates-io.replace-with="codex-build-cache"', '--config', "source.codex-build-cache.registry=`"$RegistryBridge`"")
         $env:CARGO_HTTP_PROXY = ''
         $env:CARGO_HTTP_TIMEOUT = '240'
     }
+    $cargoPreference = $ErrorActionPreference
+    try {
+    $ErrorActionPreference = 'Continue'
     if ($Stage -eq 'Check') {
-        & $cargo @registryArguments check -p codex-dedicated-proxy -p codex-cli --bin codex
+        & $cargo @registryArguments check -p codex-dedicated-proxy -p codex-cli --bin codex --bin codex-proxy-service
     } elseif ($Stage -eq 'Test') {
         & $cargo @registryArguments test -p codex-dedicated-proxy -p codex-http-client -p codex-websocket-client --lib
     } elseif ($Stage -eq 'RouteTest') {
         & $cargo @registryArguments test -p codex-login -p codex-exec-server --lib dedicated_proxy
     } elseif ($Stage -eq 'KernelTest') {
         if ((Get-FileHash -LiteralPath $CorePath -Algorithm SHA256).Hash -ne '3C107D54EF1B895E4980B53F517D52F3C1137101FA2637347C9CE343FC50D7B2') { throw 'Pinned Mihomo checksum mismatch' }
-        New-Item -ItemType Directory -Path 'target\debug\deps' -Force | Out-Null
-        Copy-Item -LiteralPath $CorePath -Destination 'target\debug\deps\codex-mihomo.exe'
+        $kernelTestDirectory = Join-Path $env:CARGO_TARGET_DIR 'debug\deps'
+        New-Item -ItemType Directory -Path $kernelTestDirectory -Force -ErrorAction Stop | Out-Null
+        Copy-Item -LiteralPath $CorePath -Destination (Join-Path $kernelTestDirectory 'codex-mihomo.exe') -ErrorAction Stop
         & $cargo @registryArguments test -p codex-dedicated-proxy --lib --features serde_json/arbitrary_precision -- --ignored
     } else {
         $releaseBinaries = @(
             'codex',
+            'codex-proxy-service',
             'codex-code-mode-host',
             'codex-windows-sandbox-setup',
             'codex-windows-sandbox-service',
@@ -334,10 +376,13 @@ try {
         $releaseBinaryArguments = foreach ($binary in $releaseBinaries) {
             @('--bin', $binary)
         }
-        & $cargo @registryArguments build --release @releaseBinaryArguments
+        $profileArguments = @()
+        if ($Stage -eq 'Release') { $profileArguments += '--release' }
+        & $cargo @registryArguments build @profileArguments @releaseBinaryArguments
     }
-    if ($LASTEXITCODE -ne 0) { throw "Cargo $Stage failed" }
-    if ($Stage -eq 'Release') {
+    if ($LASTEXITCODE -ne 0) { throw "Cargo $Stage failed (exit $LASTEXITCODE)" }
+    } finally { $ErrorActionPreference = $cargoPreference }
+    if ($Stage -in @('Dev', 'Release')) {
         $destination = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $workspaceRoot 'release\CodexDedicated' }
         New-Item -ItemType Directory -Path $destination -Force | Out-Null
         if ((Get-FileHash -LiteralPath $CorePath -Algorithm SHA256).Hash -ne '3C107D54EF1B895E4980B53F517D52F3C1137101FA2637347C9CE343FC50D7B2') { throw 'Pinned Mihomo checksum mismatch' }
@@ -346,7 +391,9 @@ try {
         New-Item -ItemType Directory -Path $packageResources, $packagePath -Force | Out-Null
         foreach ($binary in $releaseBinaries) {
             if ($binary -ne 'codex-voice-host') {
-                $binarySource = Join-Path $env:CARGO_TARGET_DIR "release\$binary.exe"
+                $profileDirectory = 'debug'
+                if ($Stage -eq 'Release') { $profileDirectory = 'release' }
+                $binarySource = Join-Path $env:CARGO_TARGET_DIR "$profileDirectory\$binary.exe"
                 # Keep the root copy for the dedicated launcher and legacy helper lookup.
                 Copy-Item -LiteralPath $binarySource -Destination $destination
                 if ($binary -in @('codex-command-runner', 'codex-windows-sandbox-setup')) {
@@ -385,14 +432,14 @@ try {
                 buildCommit = $voiceInputManifest.buildCommit
                 appTarget = $voiceTarget
                 voiceTarget = $voiceTarget
-                appVersion = '0.162.0+dedicated'
+                appVersion = $distributionVersion
                 sha256 = $voiceManifestHashes
             }
             Write-Utf8NoBom -Path (Join-Path $voiceDestination 'manifest.json') -Content ($voiceManifest | ConvertTo-Json -Depth 6)
         }
         $packageMetadata = [ordered]@{
             layoutVersion = 1
-            version = '0.162.0+dedicated'
+            version = $distributionVersion
             target = $voiceTarget
             variant = 'codex'
             # The dedicated distribution keeps codex.exe at its historical root path.
@@ -418,9 +465,11 @@ try {
         }
         Copy-Item -LiteralPath (Join-Path $windivert 'WinDivert-LGPL.txt'), (Join-Path $windivert 'WinDivert-v2.2.2-source.zip') -Destination $destination
         Copy-Item -LiteralPath (Join-Path $repoRoot 'third_party\proxybridge\LICENSE') -Destination (Join-Path $destination 'LICENSE-ProxyBridge.txt')
-        $bridgeSources = (Get-ChildItem -LiteralPath (Join-Path $repoRoot 'third_party\proxybridge') -File).FullName
+        $bridgeSources = @((Get-ChildItem -LiteralPath (Join-Path $repoRoot 'third_party\proxybridge') -File).FullName)
+        $bridgeSources += Join-Path $repoRoot 'third_party\proxybridge\tests'
         Compress-Archive -LiteralPath $bridgeSources -DestinationPath (Join-Path $destination 'ProxyBridge-source.zip') -Force
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'configure-desktop-forwarding.ps1') -Destination $destination
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'manage-desktop-proxy-service.ps1') -Destination $destination
         & (Join-Path $PSScriptRoot 'configure-desktop-forwarding.ps1') -DistributionDirectory $destination
         if (!$?) { throw 'Desktop forwarding configuration failed' }
         Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $destination 'LICENSE-Codex.txt')
@@ -433,9 +482,10 @@ try {
             if (!(Test-Path -LiteralPath $materialPath)) { throw "Missing Mihomo distribution material: $material" }
             Copy-Item -LiteralPath $materialPath -Destination $destination
         }
-        $distributionLabel = if ($voiceEnabled) { 'Codex 0.162.0 + Mihomo 1.19.32 + official voice runtime' } else { 'Codex 0.162.0 + Mihomo 1.19.32' }
+        $distributionLabel = "Codex $distributionVersion + Mihomo 1.19.32"
+        if ($voiceEnabled) { $distributionLabel += ' + official voice runtime' }
         Write-Utf8NoBom -Path (Join-Path $destination 'codex-dedicated-proxy.distribution') -Content $distributionLabel
-        $buildResultJson = @{ success=$true; stage='Release'; targetDirectory=$env:CARGO_TARGET_DIR; outputDirectory=$destination;
+        $buildResultJson = @{ success=$true; stage=$Stage; targetDirectory=$env:CARGO_TARGET_DIR; outputDirectory=$destination;
            freshBuild=[bool]$FreshBuild; voiceEnabled=$voiceEnabled; testsRun=$false; completedAt=[DateTimeOffset]::Now.ToString('o') } |
            ConvertTo-Json
         Write-Utf8NoBom -Path (Join-Path $destination 'build-result.json') -Content $buildResultJson
