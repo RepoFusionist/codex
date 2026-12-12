@@ -74,7 +74,7 @@ fn entry_caps_bound_required_and_optional_text_preserving_metadata_and_opaque_pa
                 )),
             },
         ],
-        truncations: Vec::new(),
+        ..Default::default()
     };
     assert!(
         context
@@ -83,37 +83,14 @@ fn entry_caps_bound_required_and_optional_text_preserving_metadata_and_opaque_pa
             .is_ok()
     );
     let limits = ElasticSectionLimits::new(ENTRY_TOKENS, ENTRY_TOKENS).unwrap();
-    let config = ElasticBudgetConfig {
+    let config = crate::budget::tests::complete_minimum_budget(ElasticBudgetConfig {
         sections: [
             (ElasticSection::TranscriptTools, limits),
             (ElasticSection::TranscriptMessages, limits),
         ]
         .into(),
-    };
-    let tiny_limit = ElasticSectionLimits::new(
-        /*min_total_section_tokens*/ 1, /*max_section_entry_tokens*/ 1,
-    )
-    .unwrap();
-    let mut tiny_config = config.clone();
-    for limit in tiny_config.sections.values_mut() {
-        *limit = tiny_limit;
-    }
-    let minimal = context
-        .clone()
-        .prepare_elastic_entries(&tiny_config)
-        .unwrap()
-        .enforce_budget(
-            crate::RequestBudget {
-                max_input_tokens: ENTRY_TOKENS,
-                existing_context_tokens: 0,
-            },
-            "Evidence was shortened.".to_owned(),
-        )
-        .unwrap();
-    assert!(
-        matches!(&minimal.sections[0].delivery, SectionDelivery::UserContent(items)
-        if items.first().is_some_and(|item| item.retention == Retention::Required))
-    );
+        ..Default::default()
+    });
     let prepared = context.prepare_elastic_entries(&config).unwrap();
     let SectionDelivery::UserContent(items) = &prepared.context.sections[0].delivery else {
         panic!("transcript");
@@ -152,7 +129,55 @@ fn entry_caps_bound_required_and_optional_text_preserving_metadata_and_opaque_pa
 }
 
 #[test]
-fn exact_actions_stay_whole_while_supporting_context_is_capped() {
+fn dropping_a_capped_tool_result_charges_only_the_remaining_bytes() {
+    let text = "évidence ".repeat(1000);
+    let item = Budgeted::optional(SectionContent::from(text.clone()), BudgetPriority::Tool);
+    let context = ComposedContext {
+        sections: vec![SectionOutput {
+            id: "conversation_transcript",
+            delivery: SectionDelivery::UserContent(vec![item.clone(), item]),
+        }],
+        ..Default::default()
+    };
+    let limits = ElasticSectionLimits::new(
+        /*min_total_section_tokens*/ 128, /*max_section_entry_tokens*/ 128,
+    )
+    .unwrap()
+    .with_max_total_section_tokens(/*maximum*/ 128)
+    .unwrap();
+    let config = crate::budget::tests::complete_minimum_budget(ElasticBudgetConfig {
+        sections: [(ElasticSection::TranscriptTools, limits)].into(),
+        ..Default::default()
+    });
+    let admitted = context
+        .prepare_elastic_entries(&config)
+        .unwrap()
+        .enforce_budget(
+            crate::RequestBudget {
+                max_input_tokens: 100_000,
+                existing_context_tokens: 0,
+            },
+            "omitted".to_owned(),
+        )
+        .unwrap();
+    let SectionDelivery::UserContent(items) = &admitted.sections[0].delivery else {
+        panic!("expected transcript");
+    };
+    let [kept] = items.as_slice() else {
+        panic!("expected one retained result")
+    };
+    let capped = kept.content.evidence_bytes();
+    assert_eq!(
+        admitted.truncated,
+        crate::TruncatedBytes {
+            per_item: [(ElasticSection::TranscriptTools, 2 * (text.len() - capped))].into(),
+            holistic: [(ElasticSection::TranscriptTools, capped)].into(),
+        }
+    );
+}
+
+#[test]
+fn exact_actions_and_permissions_stay_whole_while_supporting_context_is_capped() {
     const ENTRY_TOKENS: usize = 128;
     const REPEATS: usize = 1_000;
     let json = serde_json::json!({"tool": "write_record", "arguments": {
@@ -160,6 +185,10 @@ fn exact_actions_stay_whole_while_supporting_context_is_capped() {
     }})
     .to_string();
     let supporting = "supporting context ".repeat(REPEATS);
+    let permissions = "denied path ".repeat(REPEATS);
+    let (permission_start, permission_end) =
+        <crate::PermissionContext as codex_context_fragments::ContextualUserFragment>::type_markers(
+        );
     for kind in [
         crate::PlannedActionKind::Command { json: json.clone() },
         crate::PlannedActionKind::TerminalInput { json: json.clone() },
@@ -168,34 +197,57 @@ fn exact_actions_stay_whole_while_supporting_context_is_capped() {
             has_trigger: true,
         },
     ] {
-        let context = crate::CollectedContext {
-            sections: vec![crate::ContextSection::PlannedAction(crate::PlannedAction {
-                kind,
-                reason: Some(supporting.clone()),
-                tool_descriptions: crate::GuardianToolDescriptions::new(
-                    Some(&supporting),
-                    /*connector*/ None,
-                ),
-            })],
-        }
-        .compose(
-            crate::ContextPresentation::SyncFull {
-                session_id: "review",
-            },
-            crate::PreparedTranscript {
-                items: Vec::new(),
-                omission_note: None,
-                truncations: Vec::new(),
-            },
+        let mut collected = crate::CollectedContext {
+            sections: vec![
+                crate::ContextSection::PermissionContext {
+                    items: vec![
+                        permission_start.into(),
+                        permissions.clone(),
+                        permission_end.into(),
+                    ],
+                },
+                crate::ContextSection::SenderUserMessages {
+                    items: vec![supporting.clone()],
+                },
+                crate::ContextSection::PlannedAction(crate::PlannedAction {
+                    arguments_truncated: false,
+                    kind,
+                    reason: Some(supporting.clone()),
+                    tool_descriptions: crate::GuardianToolDescriptions::new(
+                        Some(&supporting),
+                        /*connector*/ None,
+                    ),
+                }),
+            ],
+        };
+        let mut transcript = crate::PreparedTranscript::default();
+        crate::preparation::prepare_sections(
+            &mut collected,
+            crate::ContextBudgeting::Elastic,
+            &mut transcript.truncated,
         )
         .unwrap();
-        let config = ElasticBudgetConfig {
-            sections: [(
+        let context = collected
+            .compose_prepared(
+                crate::ContextPresentation::SyncFull {
+                    session_id: "review",
+                },
+                transcript,
+            )
+            .unwrap();
+        let limits = ElasticSectionLimits::new(ENTRY_TOKENS, ENTRY_TOKENS)
+            .and_then(|limits| limits.with_max_total_section_tokens(ENTRY_TOKENS))
+            .unwrap();
+        let config = crate::budget::tests::complete_minimum_budget(ElasticBudgetConfig {
+            sections: [
                 ElasticSection::PlannedAction,
-                ElasticSectionLimits::new(ENTRY_TOKENS, ENTRY_TOKENS).unwrap(),
-            )]
+                ElasticSection::PermissionContext,
+                ElasticSection::SenderUserMessages,
+            ]
+            .map(|section| (section, limits))
             .into(),
-        };
+            ..Default::default()
+        });
         let prepared = context.prepare_elastic_entries(&config).unwrap();
         let SectionDelivery::UserContent(items) =
             &prepared.context.sections.last().unwrap().delivery
@@ -205,8 +257,9 @@ fn exact_actions_stay_whole_while_supporting_context_is_capped() {
         let expected = ContentItem::InputText {
             text: format!("{json}\n"),
         };
+        let permission_tokens = section_content_tokens(&permissions.clone().into());
         for item in items {
-            if !matches!(&item.content, SectionContent::Exact(content) if content == &expected) {
+            if !item.protected {
                 assert!(
                     section_content_tokens(&item.content)
                         + content_framing_tokens(/*item_count*/ 1)
@@ -219,7 +272,9 @@ fn exact_actions_stay_whole_while_supporting_context_is_capped() {
                 .clone()
                 .enforce_budget(
                     crate::RequestBudget {
-                        max_input_tokens: crate::budget::content_tokens(&expected) - 1,
+                        max_input_tokens: crate::budget::content_tokens(&expected)
+                            + permission_tokens
+                            - 1,
                         existing_context_tokens: 0,
                     },
                     "Evidence omitted.".to_owned(),
@@ -227,7 +282,7 @@ fn exact_actions_stay_whole_while_supporting_context_is_capped() {
                 .is_err()
         );
         let budget = crate::RequestBudget {
-            max_input_tokens: prepared.context.estimated_tokens(),
+            max_input_tokens: prepared.context.estimated_tokens() + ENTRY_TOKENS,
             existing_context_tokens: 0,
         };
         let messages = prepared
@@ -236,5 +291,24 @@ fn exact_actions_stay_whole_while_supporting_context_is_capped() {
             .into_messages();
         assert!(messages.iter().any(|message| matches!(message,
             ResponseItem::Message { content, .. } if content.contains(&expected))));
+        assert!(
+            !serde_json::to_string(&messages)
+                .unwrap()
+                .contains(&supporting)
+        );
+        for (start, end, body) in [
+            (permission_start, permission_end, permissions.as_str()),
+            (
+                ">>> SENDER EVIDENCE CONTEXT START\nHost:",
+                ">>> SENDER EVIDENCE CONTEXT END\n",
+                "supporting context",
+            ),
+        ] {
+            assert!(messages.iter().any(|message| matches!(message,
+                ResponseItem::Message { content, .. } if
+                    content.iter().any(|part| matches!(part, ContentItem::InputText { text } if text.starts_with(start))) &&
+                    content.iter().any(|part| matches!(part, ContentItem::InputText { text } if text == end)) &&
+                    content.iter().any(|part| matches!(part, ContentItem::InputText { text } if text.contains(body))))));
+        }
     }
 }

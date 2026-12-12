@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use codex_guardian_context::CachedApprovalContext;
 use codex_protocol::ThreadId;
 
 use crate::ExtensionData;
@@ -26,7 +27,7 @@ pub trait SynchronousApprovalReviewer: Send + Sync {
     fn review<'a>(
         &'a self,
         reason: codex_protocol::approvals::GuardianReviewReason,
-        async_approval: Option<crate::ExtensionFuture<'a, ()>>,
+        async_approval: Option<crate::ExtensionFuture<'a, CachedApprovalContext>>,
     ) -> crate::ExtensionFuture<'a, Option<codex_protocol::protocol::ReviewDecision>>;
 }
 
@@ -42,6 +43,8 @@ pub struct ApprovalDecisionInput<'a> {
     pub action: &'a serde_json::Value,
     pub thread_id: ThreadId,
     pub thread_store: &'a ExtensionData,
+    /// Captured configuration and evidence owned by the requesting turn.
+    pub turn_store: &'a ExtensionData,
     pub category: codex_protocol::openai_models::GuardianScope,
     pub approval_policy: codex_protocol::protocol::AskForApproval,
     pub approvals_reviewer: codex_protocol::config_types::ApprovalsReviewer,

@@ -11,6 +11,13 @@ use core_test_support::PathBufExt;
 use core_test_support::test_path_buf;
 use futures::poll;
 use pretty_assertions::assert_eq;
+use std::future::poll_fn;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 use test_case::test_case;
@@ -21,6 +28,16 @@ enum ExecutionCancellationTiming {
     PendingReview,
     AcceptedReview,
     TurnFinished,
+}
+
+/// Observes queue handoffs before a blocked request is polled again.
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[test_case(ExecutionCancellationTiming::PendingReview; "pending_review")]
@@ -91,7 +108,7 @@ async fn execution_cancellation_respects_network_approval_boundary(
         )
         .await;
     let service = &session.services.network_approval;
-    register_call_with_default_shell_trigger(service, "execution-1").await;
+    let (_execution_1, _) = register_call_with_default_shell_trigger(service, "execution-1").await;
     let request = NetworkPolicyRequest {
         protocol: NetworkProtocol::Http,
         host: "example.com".to_string(),
@@ -121,7 +138,10 @@ async fn execution_cancellation_respects_network_approval_boundary(
     })
     .await
     .unwrap();
+    let key =
+        HostApprovalKey::from_request(&request, NetworkApprovalProtocol::Http, "local".to_string());
     let mut queued = None;
+    let mut _queued_registration = None;
     let expected_decision = match timing {
         ExecutionCancellationTiming::TurnFinished => {
             finish_turn.cancel();
@@ -139,9 +159,6 @@ async fn execution_cancellation_respects_network_approval_boundary(
             NetworkDecision::deny("not_allowed")
         }
         ExecutionCancellationTiming::AcceptedReview => {
-            let mut queue_events = core_test_support::tracing::NamedTraceEvents::subscribe(
-                "codex.network_approval.queued",
-            );
             let started = Instant::now();
             let timing = turn
                 .turn_timing_state
@@ -153,7 +170,9 @@ async fn execution_cancellation_respects_network_approval_boundary(
                     started,
                     Some(CriticalPath::default()),
                 );
-            register_call_with_default_shell_trigger(service, "execution-2").await;
+            let (registration, _) =
+                register_call_with_default_shell_trigger(service, "execution-2").await;
+            _queued_registration = Some(registration);
             let mut waiter = Box::pin(service.handle_inline_policy_request(
                 Arc::clone(&session),
                 NetworkPolicyRequest {
@@ -161,11 +180,40 @@ async fn execution_cancellation_respects_network_approval_boundary(
                     ..request.clone()
                 },
             ));
-            tokio::select! {
-                result = waiter.as_mut() => panic!("expected queued request, got {result:?}"),
-                event = queue_events.next() => event.expect("execution joins the queue"),
+            let queue = Arc::downgrade(
+                &service
+                    .pending_host_approvals
+                    .lock()
+                    .unwrap()
+                    .manual_prompts[&key],
+            );
+            let initial_owners = queue.strong_count();
+            // The reviewer runs in a separate task. Drive the request until it holds a
+            // reference to the prompt queue, while the first execution still owns its permit.
+            timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    assert!(waiter.as_mut().poll(cx).is_pending());
+                    if queue.strong_count() > initial_owners {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("second execution joins the prompt queue");
+            let wakes = Arc::new(WakeCount::default());
+            {
+                let waker = Waker::from(Arc::clone(&wakes));
+                let mut cx = Context::from_waker(&waker);
+                // Install the counting waker on the semaphore before the session grant.
+                assert!(
+                    std::pin::pin!(tokio::task::unconstrained(waiter.as_mut()))
+                        .poll(&mut cx)
+                        .is_pending()
+                );
             }
-            queued = Some((waiter, timing, started));
             let commit_guard = service.session_policy_commit_lock.lock().await;
             session
                 .notify_approval(
@@ -179,6 +227,8 @@ async fn execution_cancellation_respects_network_approval_boundary(
             assert!(*session.subscribe_elicitation_pause_state().borrow());
             service.record_call_outcome("execution-1", "original execution denial".to_string());
             assert!(poll!(decision.as_mut()).is_pending());
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+            queued = Some((waiter, timing, started, wakes));
             drop(commit_guard);
             NetworkDecision::Allow
         }
@@ -189,7 +239,11 @@ async fn execution_cancellation_respects_network_approval_boundary(
             .expect("finish cancelled or accepted review"),
         expected_decision,
     );
-    if let Some((queued, timing, started)) = queued {
+    if let Some((queued, timing, started, wakes)) = queued {
+        assert!(
+            wakes.0.load(Ordering::Relaxed) > 0,
+            "the session grant must wake the queued request before it is polled again"
+        );
         assert_eq!(
             timeout(Duration::from_secs(5), queued).await.unwrap(),
             NetworkDecision::Allow
@@ -204,8 +258,6 @@ async fn execution_cancellation_respects_network_approval_boundary(
                 > Duration::ZERO
         );
     }
-    let key =
-        HostApprovalKey::from_request(&request, NetworkApprovalProtocol::Http, "local".to_string());
     assert_eq!(
         service.session_approved_hosts.lock().await.contains(&key),
         expected_decision == NetworkDecision::Allow,
@@ -244,6 +296,7 @@ async fn execution_cancellation_respects_network_approval_boundary(
             approval.effective_approval_id(),
             Some(approval.turn_id),
             ReviewDecision::Abort,
+            /*submissions*/ None,
         )
         .await;
     assert!(session.active_turn.lock().await.is_some());
@@ -503,20 +556,6 @@ async fn sync_session_approved_hosts_to_replaces_existing_target_hosts() {
 #[test_case(PendingApprovalDecision::AllowForSession, 3; "session grant wakes all waiters")]
 #[tokio::test]
 async fn manual_prompt_wakeups(decision: PendingApprovalDecision, expected: usize) {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-    use std::task::Context;
-    use std::task::Wake;
-    use std::task::Waker;
-
-    #[derive(Default)]
-    struct WakeCount(AtomicUsize);
-    impl Wake for WakeCount {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     let (session, turn, _events) = crate::session::tests::make_session_and_context_with_rx().await;
     let service = &session.services.network_approval;
     let owner = |id: &str| {
@@ -564,12 +603,11 @@ async fn manual_prompt_wakeups(decision: PendingApprovalDecision, expected: usiz
 #[tokio::test]
 async fn dropping_pending_owner_denies_waiters_and_preserves_replacement() {
     let service = NetworkApprovalService::default();
-    let execution_cancellation =
+    let (_registration_execution_cancellation, execution_cancellation) =
         register_call_with_default_shell_trigger(&service, "execution-1").await;
     let deferred = DeferredNetworkApproval {
-        registration_id: "execution-1".to_string(),
+        registration: Arc::new(_registration_execution_cancellation),
         cancellation_token: execution_cancellation.clone(),
-        finish_outcome: Arc::new(OnceCell::new()),
         _execution_proxy: None,
     };
     let key = pending_key(
@@ -609,8 +647,7 @@ async fn dropping_pending_owner_denies_waiters_and_preserves_replacement() {
     );
     assert!(execution_cancellation.is_cancelled());
     let error = deferred
-        .finish(&service)
-        .await
+        .finish()
         .expect_err("abandoned approval should fail its execution closed");
     assert!(matches!(
         error,
@@ -759,31 +796,30 @@ fn denied_blocked_request_for_execution(host: &str, execution_id: &str) -> Block
 async fn register_call_with_default_shell_trigger(
     service: &NetworkApprovalService,
     registration_id: &str,
-) -> CancellationToken {
+) -> (NetworkApprovalRegistration, CancellationToken) {
     let cancellation_token = CancellationToken::new();
-    service
-        .register_call(ActiveNetworkApprovalCall {
-            registration_id: registration_id.to_string(),
-            turn_id: "turn-1".to_string(),
-            tool_name: ToolName::plain("exec_command"),
-            trigger: GuardianNetworkAccessTrigger {
-                call_id: registration_id.to_string(),
-                tool_name: "exec_command".to_string(),
-                command: vec!["curl".to_string(), "https://example.com".to_string()],
-                cwd: PathUri::from_abs_path(&test_path_buf("/tmp").abs()),
-                sandbox_permissions: SandboxPermissions::UseDefault,
-                additional_permissions: None,
-                justification: None,
-                tty: None,
-            },
-            command: "curl https://example.com".to_string(),
-            environment_id: "local".to_string(),
-            permission_profile: PermissionProfile::workspace_write(),
-            environments: TurnEnvironmentSnapshot::default(),
-            cancellation_token: cancellation_token.clone(),
-        })
-        .await;
-    cancellation_token
+    let registration = service.register_call(ActiveNetworkApprovalCall {
+        registration_id: registration_id.to_string(),
+        turn_id: "turn-1".to_string(),
+        root_turn_id: None,
+        tool_name: ToolName::plain("exec_command"),
+        trigger: GuardianNetworkAccessTrigger {
+            call_id: registration_id.to_string(),
+            tool_name: "exec_command".to_string(),
+            command: vec!["curl".to_string(), "https://example.com".to_string()],
+            cwd: PathUri::from_abs_path(&test_path_buf("/tmp").abs()),
+            sandbox_permissions: SandboxPermissions::UseDefault,
+            additional_permissions: None,
+            justification: None,
+            tty: None,
+        },
+        command: "curl https://example.com".to_string(),
+        environment_id: "local".to_string(),
+        permission_profile: PermissionProfile::workspace_write(),
+        environments: TurnEnvironmentSnapshot::default(),
+        cancellation_token: cancellation_token.clone(),
+    });
+    (registration, cancellation_token)
 }
 
 #[tokio::test]
@@ -801,36 +837,70 @@ async fn active_call_preserves_triggering_command_context() {
         tty: None,
     };
 
-    service
-        .register_call(ActiveNetworkApprovalCall {
-            registration_id: "registration-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            trigger: expected.clone(),
-            tool_name: tool_name.clone(),
-            command: "curl https://example.com".to_string(),
-            environment_id: "remote".to_string(),
-            permission_profile: PermissionProfile::workspace_write(),
-            environments: TurnEnvironmentSnapshot::default(),
-            cancellation_token: CancellationToken::new(),
-        })
-        .await;
+    let _registration = service.register_call(ActiveNetworkApprovalCall {
+        registration_id: "registration-1".to_string(),
+        turn_id: "turn-1".to_string(),
+        root_turn_id: Some("issuing-root".to_string()),
+        trigger: expected.clone(),
+        tool_name: tool_name.clone(),
+        command: "curl https://example.com".to_string(),
+        environment_id: "remote".to_string(),
+        permission_profile: PermissionProfile::workspace_write(),
+        environments: TurnEnvironmentSnapshot::default(),
+        cancellation_token: CancellationToken::new(),
+    });
 
-    let call = service
-        .resolve_single_active_call()
+    let request = NetworkPolicyRequest {
+        protocol: NetworkProtocol::Http,
+        host: "example.com".to_string(),
+        port: 80,
+        execution_id: Some("registration-1".to_string()),
+        environment_id: Some("remote".to_string()),
+        client_addr: None,
+        method: None,
+        command: None,
+        exec_policy_hint: None,
+        disconnect: None,
+        cancellation: None,
+    };
+    let attributed = service
+        .resolve_request_attribution(&request)
         .await
-        .expect("single active call should resolve");
+        .expect("tagged request should resolve");
+    assert_eq!(
+        attributed.reviewed_action_root_turn_id.as_deref(),
+        Some("issuing-root")
+    );
+    let call = attributed.owner_call.expect("registered execution");
 
     assert_eq!(&call.trigger, &expected);
     assert_eq!(call.tool_name, tool_name);
     assert_eq!(call.command, "curl https://example.com");
     assert_eq!(call.environment_id, "remote");
+
+    let untagged = service
+        .resolve_request_attribution(&NetworkPolicyRequest {
+            execution_id: None,
+            ..request
+        })
+        .await
+        .expect("untagged request can use current settings");
+    assert_eq!(
+        (
+            untagged.owner_call.is_some(),
+            untagged.reviewed_action_root_turn_id
+        ),
+        (true, None)
+    );
 }
 
 #[tokio::test]
 async fn multiple_active_calls_are_ambiguous_even_in_the_same_environment() {
     let service = NetworkApprovalService::default();
-    register_call_with_default_shell_trigger(&service, "registration-1").await;
-    register_call_with_default_shell_trigger(&service, "registration-2").await;
+    let (_registration_1, _) =
+        register_call_with_default_shell_trigger(&service, "registration-1").await;
+    let (_registration_2, _) =
+        register_call_with_default_shell_trigger(&service, "registration-2").await;
 
     match service.resolve_active_call_attribution().await {
         ActiveNetworkApprovalAttribution::Ambiguous => {}
@@ -843,7 +913,7 @@ async fn multiple_active_calls_are_ambiguous_even_in_the_same_environment() {
 #[tokio::test]
 async fn record_blocked_request_sets_policy_outcome_for_owner_call() {
     let service = NetworkApprovalService::default();
-    let cancellation_token =
+    let (_registration_cancellation_token, cancellation_token) =
         register_call_with_default_shell_trigger(&service, "registration-1").await;
 
     service
@@ -862,7 +932,8 @@ async fn record_blocked_request_sets_policy_outcome_for_owner_call() {
 #[tokio::test]
 async fn blocked_request_does_not_override_recorded_approval_outcome() {
     let service = NetworkApprovalService::default();
-    register_call_with_default_shell_trigger(&service, "registration-1").await;
+    let (_registration_1, _) =
+        register_call_with_default_shell_trigger(&service, "registration-1").await;
     let rejection = "approval client unavailable";
 
     service.record_call_outcome("registration-1", rejection.to_string());
@@ -879,7 +950,8 @@ async fn blocked_request_does_not_override_recorded_approval_outcome() {
 #[tokio::test]
 async fn specific_approval_outcome_replaces_earlier_blocked_request() {
     let service = NetworkApprovalService::default();
-    register_call_with_default_shell_trigger(&service, "registration-1").await;
+    let (_registration_1, _) =
+        register_call_with_default_shell_trigger(&service, "registration-1").await;
     let rejection = "specific approval rejection";
 
     service
@@ -896,7 +968,8 @@ async fn specific_approval_outcome_replaces_earlier_blocked_request() {
 #[tokio::test]
 async fn disconnect_fallback_preserves_earlier_approval_outcome() {
     let service = NetworkApprovalService::default();
-    let cancellation = register_call_with_default_shell_trigger(&service, "registration-1").await;
+    let (_registration_cancellation, cancellation) =
+        register_call_with_default_shell_trigger(&service, "registration-1").await;
     let denial = "approval client unavailable";
 
     service.record_call_outcome("registration-1", denial.to_string());
@@ -912,7 +985,8 @@ async fn disconnect_fallback_preserves_earlier_approval_outcome() {
 #[tokio::test]
 async fn disconnect_fallback_cancels_execution_and_yields_to_explicit_denial() {
     let service = NetworkApprovalService::default();
-    let cancellation = register_call_with_default_shell_trigger(&service, "registration-1").await;
+    let (_registration_cancellation, cancellation) =
+        register_call_with_default_shell_trigger(&service, "registration-1").await;
     let disconnect = "network disconnected";
     let denial = "explicit approval denial";
 
@@ -934,7 +1008,8 @@ async fn disconnect_fallback_cancels_execution_and_yields_to_explicit_denial() {
 #[tokio::test]
 async fn latest_specific_approval_outcome_replaces_earlier_specific_outcome() {
     let service = NetworkApprovalService::default();
-    register_call_with_default_shell_trigger(&service, "registration-1").await;
+    let (_registration_1, _) =
+        register_call_with_default_shell_trigger(&service, "registration-1").await;
 
     service.record_call_outcome("registration-1", "earlier approval rejection".to_string());
     service.record_call_outcome("registration-1", "latest approval rejection".to_string());
@@ -965,23 +1040,22 @@ fn approval_denial_messages_are_bounded_for_model_context() {
 #[tokio::test]
 async fn deferred_finish_reuses_denial_result_after_first_consumer() {
     let service = NetworkApprovalService::default();
-    let cancellation_token =
+    let (_registration_cancellation_token, cancellation_token) =
         register_call_with_default_shell_trigger(&service, "registration-1").await;
     let deferred = DeferredNetworkApproval {
-        registration_id: "registration-1".to_string(),
+        registration: Arc::new(_registration_cancellation_token),
         cancellation_token,
-        finish_outcome: Arc::new(OnceCell::new()),
         _execution_proxy: None,
     };
     service.record_call_outcome("registration-1", "network denied".to_string());
 
     let first = deferred
-        .finish(&service)
-        .await
+        .finish()
         .expect_err("first consumer should see denial");
-    let second = deferred
-        .finish(&service)
-        .await
+    let observer = deferred.clone();
+    drop(deferred);
+    let second = observer
+        .finish()
         .expect_err("second consumer should reuse denial");
 
     assert!(matches!(first, ToolError::Rejected(message) if message == "network denied"));
@@ -991,9 +1065,9 @@ async fn deferred_finish_reuses_denial_result_after_first_consumer() {
 #[tokio::test]
 async fn record_call_outcome_ignores_inactive_call() {
     let service = NetworkApprovalService::default();
-    let cancellation_token =
+    let (_registration_cancellation_token, cancellation_token) =
         register_call_with_default_shell_trigger(&service, "registration-1").await;
-    service.unregister_call("registration-1").await;
+    drop(_registration_cancellation_token);
 
     service.record_call_outcome("registration-1", "network denied".to_string());
 
@@ -1004,8 +1078,10 @@ async fn record_call_outcome_ignores_inactive_call() {
 #[tokio::test]
 async fn record_blocked_request_ignores_ambiguous_unattributed_blocked_requests() {
     let service = NetworkApprovalService::default();
-    register_call_with_default_shell_trigger(&service, "registration-1").await;
-    register_call_with_default_shell_trigger(&service, "registration-2").await;
+    let (_registration_1, _) =
+        register_call_with_default_shell_trigger(&service, "registration-1").await;
+    let (_registration_2, _) =
+        register_call_with_default_shell_trigger(&service, "registration-2").await;
 
     service
         .record_blocked_request(denied_blocked_request("example.com"))
@@ -1018,8 +1094,10 @@ async fn record_blocked_request_ignores_ambiguous_unattributed_blocked_requests(
 #[tokio::test]
 async fn attributed_blocked_request_targets_one_of_multiple_active_calls() {
     let service = NetworkApprovalService::default();
-    let first = register_call_with_default_shell_trigger(&service, "registration-1").await;
-    let second = register_call_with_default_shell_trigger(&service, "registration-2").await;
+    let (_registration_first, first) =
+        register_call_with_default_shell_trigger(&service, "registration-1").await;
+    let (_registration_second, second) =
+        register_call_with_default_shell_trigger(&service, "registration-2").await;
 
     service
         .record_blocked_request(denied_blocked_request_for_execution(
@@ -1037,4 +1115,29 @@ async fn attributed_blocked_request_targets_one_of_multiple_active_calls() {
             "Network access to \"example.com\" was blocked: domain is not on the allowlist for the current sandbox mode.".to_string()
         )
     );
+}
+
+#[tokio::test]
+async fn deferred_registration_keeps_attribution_until_last_owner_drops() {
+    let service = NetworkApprovalService::default();
+    let (registration, cancellation_token) =
+        register_call_with_default_shell_trigger(&service, "registration-1").await;
+    let deferred = DeferredNetworkApproval {
+        registration: Arc::new(registration),
+        cancellation_token: cancellation_token.clone(),
+        _execution_proxy: None,
+    };
+    let observer = deferred.clone();
+    drop(deferred);
+
+    service
+        .record_blocked_request(denied_blocked_request("example.com"))
+        .await;
+    assert!(
+        cancellation_token.is_cancelled(),
+        "the remaining owner still receives denials"
+    );
+    drop(observer);
+    assert!(service.resolve_single_active_call().await.is_none());
+    assert_eq!(service.take_call_outcome("registration-1").await, None);
 }

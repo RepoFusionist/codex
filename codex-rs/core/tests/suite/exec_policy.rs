@@ -37,6 +37,7 @@ use core_test_support::responses::sse_completed;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_target_windows;
 use core_test_support::skip_if_wine_exec;
+use core_test_support::test_codex::TestCodexHarness;
 use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
@@ -108,8 +109,14 @@ fn assert_no_matched_rules_invariant(output_item: &Value) {
     );
 }
 
+#[test_case::test_case(ReviewDecision::denied("git status was not approved"), None; "decline")]
+#[test_case::test_case(ReviewDecision::Approved, None; "approve")]
+#[test_case::test_case(ReviewDecision::Approved, Some("missing-working-directory"); "approve_then_launch_fails")]
 #[tokio::test]
-async fn git_status_requires_approval_under_unless_trusted() -> Result<()> {
+async fn git_status_requires_approval_under_unless_trusted(
+    decision: ReviewDecision,
+    workdir: Option<&str>,
+) -> Result<()> {
     skip_if_wine_exec!(Ok(()), "command approval requires host-native paths");
 
     let server = start_mock_server().await;
@@ -127,7 +134,7 @@ async fn git_status_requires_approval_under_unless_trusted() -> Result<()> {
     });
     let test = builder.build_with_auto_env(&server).await?;
     let call_id = "git-status-approval";
-    let args = json!({"cmd": "git status", "yield_time_ms": 1_000});
+    let args = json!({"cmd": "git status", "yield_time_ms": 1_000, "workdir": workdir});
     let initial_mock = mount_sse_once(
         &server,
         sse(vec![
@@ -152,31 +159,53 @@ async fn git_status_requires_approval_under_unless_trusted() -> Result<()> {
             text_elements: Vec::new(),
         }]))
         .await?;
-    let event = wait_for_event(&test.codex, |event| {
-        matches!(
-            event,
-            EventMsg::ExecApprovalRequest(_) | EventMsg::TurnComplete(_)
-        )
-    })
-    .await;
-    let EventMsg::ExecApprovalRequest(approval) = event else {
-        let output = results_mock.function_call_output_text(call_id);
-        panic!(
-            "expected git status to request approval before turn completion; output: {output:?}"
-        );
-    };
-    assert_eq!(approval.call_id, call_id);
-    test.codex
-        .submit(Op::ExecApproval {
-            id: approval.effective_approval_id(),
-            turn_id: None,
-            decision: ReviewDecision::denied("git status was not approved"),
-        })
-        .await?;
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::TurnComplete(_))
-    })
-    .await;
+    let mut events = Vec::new();
+    let mut process_id = None;
+    let mut turn_complete = false;
+    let mut awaiting_exit = decision == ReviewDecision::Approved;
+    // A yielded process can publish its exit after the model finishes the turn.
+    while !turn_complete || awaiting_exit {
+        match test.codex.next_event().await?.msg {
+            EventMsg::ItemStarted(event) if event.item.id() == call_id => {
+                events.push("start");
+            }
+            EventMsg::ExecApprovalRequest(approval) => {
+                events.push("prompt");
+                assert_eq!(approval.call_id, call_id);
+                test.codex
+                    .submit(Op::ExecApproval {
+                        id: approval.effective_approval_id(),
+                        turn_id: Some(approval.turn_id),
+                        decision: decision.clone(),
+                    })
+                    .await?;
+            }
+            EventMsg::ExecCommandBegin(event) if event.call_id == call_id => {
+                events.push("launch");
+                process_id = event.process_id;
+                assert_eq!(process_id.is_some(), workdir.is_none());
+            }
+            EventMsg::ExecCommandEnd(event) if event.call_id == call_id => {
+                events.push("exit");
+                awaiting_exit = false;
+            }
+            EventMsg::ItemCompleted(event) => {
+                if let codex_protocol::items::TurnItem::CommandExecution(item) = event.item {
+                    if workdir.is_some() {
+                        assert_eq!(
+                            item.status,
+                            codex_protocol::items::CommandExecutionStatus::Failed
+                        );
+                    }
+                    assert_eq!(item.id, call_id);
+                    assert_eq!(item.process_id, process_id);
+                    events.push("finish");
+                }
+            }
+            EventMsg::TurnComplete(_) => turn_complete = true,
+            _ => {}
+        }
+    }
     assert!(
         initial_mock
             .single_request()
@@ -188,7 +217,12 @@ async fn git_status_requires_approval_under_unless_trusted() -> Result<()> {
         .single_request()
         .function_call_output_text(call_id)
         .expect("shell command output");
-    assert!(output.contains("git status was not approved"), "{output}");
+    if decision == ReviewDecision::Approved {
+        assert_eq!(events, ["start", "prompt", "launch", "finish", "exit"]);
+    } else {
+        assert_eq!(events, ["start", "prompt", "finish"]);
+        assert!(output.contains("git status was not approved"), "{output}");
+    }
 
     Ok(())
 }
@@ -243,7 +277,7 @@ prefix_rule(pattern=["git", "status"], decision="allow")
 }
 
 #[tokio::test]
-async fn granular_complex_forced_rm_denial_explains_why_the_command_was_rejected() -> Result<()> {
+async fn never_complex_forced_rm_denial_explains_why_the_command_was_rejected() -> Result<()> {
     skip_if_target_windows!(Ok(()), "uses a POSIX shell command fixture");
 
     let server = start_mock_server().await;
@@ -276,13 +310,7 @@ async fn granular_complex_forced_rm_denial_explains_why_the_command_was_rejected
     submit_user_turn(
         &test,
         "run the forced rm loop",
-        AskForApproval::Granular(GranularApprovalConfig {
-            sandbox_approval: false,
-            rules: true,
-            skill_approval: true,
-            request_permissions: true,
-            mcp_elicitations: true,
-        }),
+        AskForApproval::Never,
         PermissionProfile::read_only(),
         /*collaboration_mode*/ None,
     )
@@ -306,21 +334,50 @@ async fn granular_complex_forced_rm_denial_explains_why_the_command_was_rejected
     Ok(())
 }
 
+#[test_case::test_case(PermissionProfile::workspace_write(), ReviewDecision::Approved, false; "approved_with_write_access")]
+#[test_case::test_case(PermissionProfile::read_only(), ReviewDecision::Approved, true; "approval_preserves_read_only_sandbox")]
+#[test_case::test_case(PermissionProfile::workspace_write(), ReviewDecision::denied("rejected by user"), true; "user_can_deny")]
 #[tokio::test]
-async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<()> {
+async fn granular_dangerous_command_approval_preserves_permissions(
+    permission_profile: PermissionProfile,
+    decision: ReviewDecision,
+    sentinel_survives: bool,
+) -> Result<()> {
     skip_if_target_windows!(Ok(()), "uses a POSIX shell command fixture");
 
-    let server = start_mock_server().await;
-    let mut builder = test_codex();
-    let test = builder.build_with_auto_env(&server).await?;
+    let harness =
+        TestCodexHarness::with_auto_env_builder(test_codex().with_config(move |config| {
+            config.permissions.approval_policy =
+                Constrained::allow_any(AskForApproval::Granular(GranularApprovalConfig {
+                    sandbox_approval: false,
+                    rules: false,
+                    skill_approval: false,
+                    request_permissions: true,
+                    mcp_elicitations: true,
+                }));
+            config
+                .permissions
+                .set_permission_profile(permission_profile)
+                .unwrap();
+            config.approvals_reviewer = ApprovalsReviewer::User;
+        }))
+        .await?;
+    let test = harness.test();
+    harness
+        .write_file(
+            "forced-rm-sentinel",
+            "must remain until approved with write access",
+        )
+        .await?;
+    let command = "for target in forced-rm-sentinel; do rm -rf \"$target\"; done";
     let call_id = "forced-rm-approval";
     let args = json!({
-        "cmd": COMPLEX_FORCED_RM_COMMAND,
+        "cmd": command,
         "yield_time_ms": 1_000,
     });
 
     mount_sse_once(
-        &server,
+        harness.server(),
         sse(vec![
             ev_response_created("resp-forced-rm-approval-1"),
             ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
@@ -328,8 +385,8 @@ async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<(
         ]),
     )
     .await;
-    mount_sse_once(
-        &server,
+    let results_mock = mount_sse_once(
+        harness.server(),
         sse(vec![
             ev_assistant_message("msg-forced-rm-approval-1", "done"),
             ev_completed("resp-forced-rm-approval-2"),
@@ -337,20 +394,12 @@ async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<(
     )
     .await;
 
-    submit_user_turn(
-        &test,
-        "run the forced rm loop",
-        AskForApproval::Granular(GranularApprovalConfig {
-            sandbox_approval: true,
-            rules: true,
-            skill_approval: true,
-            request_permissions: true,
-            mcp_elicitations: true,
-        }),
-        PermissionProfile::read_only(),
-        /*collaboration_mode*/ None,
-    )
-    .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "run the forced rm loop".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
 
     let approval_event = wait_for_event(&test.codex, |event| {
         matches!(
@@ -362,16 +411,17 @@ async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<(
     let EventMsg::ExecApprovalRequest(approval) = approval_event else {
         panic!("expected forced rm to request approval before turn completion");
     };
-    assert_eq!(
-        approval.command.last().map(String::as_str),
-        Some(COMPLEX_FORCED_RM_COMMAND)
-    );
+    assert_eq!(approval.command.last().map(String::as_str), Some(command));
 
+    assert!(
+        harness.path_exists("forced-rm-sentinel").await?,
+        "the command must wait for approval"
+    );
     test.codex
         .submit(Op::ExecApproval {
             id: approval.effective_approval_id(),
             turn_id: None,
-            decision: ReviewDecision::denied("rejected by user"),
+            decision,
         })
         .await?;
     wait_for_event(&test.codex, |event| {
@@ -379,6 +429,11 @@ async fn granular_complex_forced_rm_requests_approval_when_allowed() -> Result<(
     })
     .await;
 
+    assert_eq!(
+        harness.path_exists("forced-rm-sentinel").await?,
+        sentinel_survives
+    );
+    assert_no_matched_rules_invariant(&results_mock.single_request().function_call_output(call_id));
     Ok(())
 }
 
@@ -897,6 +952,7 @@ async fn environment_command_restrictions_override_saved_prefix_approvals() -> R
                 windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                 use_legacy_landlock: test.config.features.use_legacy_landlock(),
                 exec_policy: Some(RequirementsExecPolicy::new(invalid_policy)),
+                plugins: Default::default(),
                 mcp_policy: None,
                 network_policy: None,
                 selected_capability_roots: Vec::new(),
@@ -925,6 +981,7 @@ async fn environment_command_restrictions_override_saved_prefix_approvals() -> R
                 windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                 use_legacy_landlock: test.config.features.use_legacy_landlock(),
                 exec_policy: Some(RequirementsExecPolicy::new(environment_policy)),
+                plugins: Default::default(),
                 mcp_policy: None,
                 network_policy: None,
                 selected_capability_roots: Vec::new(),
@@ -1034,6 +1091,7 @@ async fn environment_command_policy_changes_invalidate_session_approvals() -> Re
                         windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                         use_legacy_landlock: test.config.features.use_legacy_landlock(),
                         exec_policy: Some(RequirementsExecPolicy::new(policy)),
+                        plugins: Default::default(),
                         mcp_policy: None,
                         network_policy: None,
                         selected_capability_roots: Vec::new(),

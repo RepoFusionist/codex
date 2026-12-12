@@ -158,7 +158,17 @@ pub(super) fn completed_item(
     let result = match event {
         EventMsg::AgentMessage(event) if !event.message.is_empty() => Some((
             TurnItem::AgentMessage(AgentMessageItem {
-                id: next_item_id()?,
+                moderation: event.moderation.as_ref().map(|decision| {
+                    codex_protocol::items::AgentMessageModeration {
+                        prompt_wellbeing_results: decision.prompt_wellbeing_results.clone(),
+                        moderated: decision.moderated,
+                        display: decision.display.clone(),
+                    }
+                }),
+                id: event
+                    .moderation
+                    .as_ref()
+                    .map_or(next_item_id()?, |decision| decision.item_id.clone()),
                 content: vec![AgentMessageContent::Text {
                     text: event.message.clone(),
                 }],
@@ -194,6 +204,7 @@ pub(super) fn completed_item(
                 TurnItem::McpToolCall(McpToolCallItem {
                     id: event.call_id.clone(),
                     server: event.invocation.server.clone(),
+                    environment_id: event.invocation.environment_id.clone(),
                     tool: event.invocation.tool.clone(),
                     arguments: event
                         .invocation
@@ -241,6 +252,7 @@ pub(super) fn completed_item(
                 input_images: event.input_images.clone(),
                 imagegen_request_id: None,
                 generation_id: event.generation_id.clone(),
+                image_metadata: event.image_metadata.clone(),
             })),
             None,
         )),

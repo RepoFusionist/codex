@@ -5,7 +5,6 @@
 mod approval_request;
 mod coverage;
 mod decision;
-mod feedback;
 mod input_budget;
 mod permissions;
 mod prompt;
@@ -19,9 +18,15 @@ pub(crate) use recorded_tool_call::review_tool_call;
 mod request_budget;
 pub(crate) use request_budget::ExhaustedReviewBudget;
 pub(crate) use request_budget::prepare_prompt as prepare_guardian_prompt;
+mod response_resampling;
+pub(crate) use response_resampling::ResponseResampling;
+mod inference;
 mod review;
 mod review_session;
 mod reviewer_config;
+pub use inference::GuardianInferenceContext;
+pub(crate) use inference::GuardianReviewerInference;
+pub use reviewer_config::guardian_policy_model;
 pub(crate) use reviewer_config::resolve_review_model;
 mod routing;
 pub(crate) use routing::ParentResponse;
@@ -33,6 +38,7 @@ pub(crate) use score_authorization::ServingAssessment;
 #[cfg(test)]
 pub(crate) mod test_host;
 
+use codex_protocol::RequestCountry;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::openai_models::CatalogModel;
 use std::sync::Arc;
@@ -42,7 +48,6 @@ use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::GuardianAssessmentOutcome;
 
 use crate::agents_md::LoadedAgentsMd;
 use crate::environment_selection::TurnEnvironmentSnapshot;
@@ -85,6 +90,14 @@ const GUARDIAN_MAX_TOOL_ENTRY_TOKENS: usize = {
 pub(crate) const GUARDIAN_MAX_ROOT_MESSAGE_TOKENS: usize = 900;
 pub(crate) use codex_guardian_reviewer::GUARDIAN_MAX_NODE_REPL_TOOL_RESULT_TOKENS;
 
+/// Evidence from the issuing MCP binding. The declaration is only for Responses replay.
+#[derive(Clone)]
+pub(crate) struct EncryptedMcpCall {
+    pub(crate) call: Arc<codex_protocol::models::ResponseItem>,
+    pub(crate) connector_id: Option<String>,
+    pub(crate) declaration: Arc<codex_tools::ResponsesApiNamespace>,
+}
+
 /// Captures review inputs from the issuing step without retaining its MCP bindings or tool router.
 /// Background network approvals and Unix interception use the active task's resolved settings.
 /// Startup reviewer prewarming intentionally uses turn-only inputs because it has no issuing step.
@@ -92,10 +105,24 @@ pub(crate) use codex_guardian_reviewer::GUARDIAN_MAX_NODE_REPL_TOOL_RESULT_TOKEN
 /// MCP elicitations use their live invocation's issuing step when available, otherwise turn inputs.
 #[derive(Clone)]
 pub(crate) struct GuardianReviewContext {
+    /// The approval ID assigned during preparation. Direct transcript replays have none.
+    review_id: Option<String>,
+    /// Parent evidence supplied for a direct review of recorded worker history.
+    root_evidence: Option<Arc<codex_app_server_protocol::GuardianRootEvidence>>,
+    pub(crate) request_country: RequestCountry,
     pub(crate) serving_assessment: Option<Arc<ServingAssessment>>,
+    /// Observational serving probe; never an approval decision.
+    pub(crate) guardian_probe: Option<bool>,
+    hook_rewrote_input: bool,
     /// The latest response ID and its connection affinity when review was requested.
     pub(crate) parent_response: Option<Arc<ParentResponse>>,
+    /// A host-verified, still-running tool invocation that requested this nested review.
+    pub(crate) enclosing_invocation_id: Option<String>,
+    pub(crate) encrypted_mcp_call: Option<EncryptedMcpCall>,
     turn: Arc<TurnContext>,
+    /// Analytics lineage of the action, which can come from an earlier turn.
+    reviewed_action_root_turn_id: Option<String>,
+    review_execution: Option<codex_direct_tool_timing::ReviewExecution>,
     environments: TurnEnvironmentSnapshot,
     project_instructions: Option<Arc<LoadedAgentsMd>>,
     // Model and reasoning inputs are carried for the follow-up Guardian and V2 migrations.
@@ -134,9 +161,19 @@ impl GuardianReviewContext {
         turn: Arc<TurnContext>,
         settings: &ResolvedStepSettings,
         environments: &TurnEnvironmentSnapshot,
+        reviewed_action_root_turn_id: Option<String>,
     ) -> Self {
         Self {
+            reviewed_action_root_turn_id,
+            review_id: None,
+            request_country: settings.request_country().clone(),
             serving_assessment: None,
+            guardian_probe: None,
+            hook_rewrote_input: false,
+            review_execution: None,
+            root_evidence: None,
+            enclosing_invocation_id: None,
+            encrypted_mcp_call: None,
             parent_response: turn.extension_data.get::<ParentResponse>(),
             environments: environments.clone(),
             project_instructions: None,
@@ -162,9 +199,18 @@ impl GuardianReviewContext {
 impl From<&Arc<StepContext>> for GuardianReviewContext {
     fn from(step: &Arc<StepContext>) -> Self {
         Self {
+            review_id: None,
+            request_country: step.settings.request_country().clone(),
             serving_assessment: step.serving_assessment.clone(),
+            guardian_probe: step.guardian_probe,
+            hook_rewrote_input: step.hook_rewrote_input,
+            review_execution: None,
+            root_evidence: None,
+            enclosing_invocation_id: None,
+            encrypted_mcp_call: None,
             parent_response: step.turn.extension_data.get::<ParentResponse>(),
             turn: Arc::clone(&step.turn),
+            reviewed_action_root_turn_id: step.turn.turn_metadata_state.root_turn_id(),
             environments: step.environments.clone(),
             project_instructions: Some(step.loaded_agents_md.clone().unwrap_or_default()),
             model_info: Arc::clone(&step.settings.model_info),
@@ -180,7 +226,15 @@ impl From<&Arc<StepContext>> for GuardianReviewContext {
 impl From<Arc<TurnContext>> for GuardianReviewContext {
     fn from(turn: Arc<TurnContext>) -> Self {
         Self {
+            review_id: None,
+            request_country: turn.initial_settings.request_country().clone(),
             serving_assessment: None,
+            guardian_probe: None,
+            hook_rewrote_input: false,
+            review_execution: None,
+            root_evidence: None,
+            enclosing_invocation_id: None,
+            encrypted_mcp_call: None,
             parent_response: turn.extension_data.get::<ParentResponse>(),
             environments: turn.initial_environments.clone(),
             project_instructions: None,
@@ -190,6 +244,7 @@ impl From<Arc<TurnContext>> for GuardianReviewContext {
             personality: turn.personality(),
             approval_policy: turn.approval_policy(),
             approvals_reviewer: turn.config.approvals_reviewer,
+            reviewed_action_root_turn_id: turn.turn_metadata_state.root_turn_id(),
             turn,
         }
     }
@@ -202,12 +257,7 @@ impl From<&Arc<TurnContext>> for GuardianReviewContext {
 }
 
 #[cfg(test)]
-use codex_guardian_reviewer::guardian_output_schema;
-
-#[cfg(test)]
 use approval_request::guardian_assessment_action;
-#[cfg(test)]
-use approval_request::guardian_request_turn_id;
 #[cfg(test)]
 use codex_guardian_reviewer::GuardianReviewOutcome;
 #[cfg(test)]
@@ -218,8 +268,6 @@ use prompt::GuardianTranscriptCursor;
 use prompt::build_guardian_prompt_items;
 #[cfg(test)]
 use prompt::collect_guardian_prompt_items_with_parent_turn;
-#[cfg(test)]
-use prompt::render_guardian_transcript_entries;
 #[cfg(test)]
 use review::run_guardian_review_session_with_retry as run_guardian_review_session_for_test;
 #[cfg(test)]

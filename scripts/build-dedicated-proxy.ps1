@@ -160,7 +160,52 @@ New-Item -ItemType Directory -Path $buildTemporaryDirectory -Force | Out-Null
 $env:TEMP = $buildTemporaryDirectory
 $env:TMP = $buildTemporaryDirectory
 $env:RUSTUP_HOME = Join-Path $toolchainRoot 'rustup-clean'
-$env:CARGO_HOME = Join-Path $toolchainRoot 'cargo'
+$cargoHome = Join-Path $toolchainRoot 'cargo'
+$cargoHomeOverride = $env:CODEX_CARGO_HOME_OVERRIDE
+if ([string]::IsNullOrWhiteSpace($cargoHomeOverride)) {
+    $env:CARGO_HOME = $cargoHome
+} else {
+    $overrideFullPath = [IO.Path]::GetFullPath($cargoHomeOverride)
+    $cargoHomeFullPath = [IO.Path]::GetFullPath($cargoHome)
+    $isDefaultCargoHome = [string]::Equals(
+        $overrideFullPath.TrimEnd('\'),
+        $cargoHomeFullPath.TrimEnd('\'),
+        [StringComparison]::OrdinalIgnoreCase
+    )
+    if ($isDefaultCargoHome) {
+        $env:CARGO_HOME = $cargoHome
+    }
+    if (!$isDefaultCargoHome) {
+        $overrideRoot = [IO.Path]::GetPathRoot($overrideFullPath)
+        if ([string]::IsNullOrWhiteSpace($overrideRoot) -or
+            ![string]::Equals(
+                $overrideFullPath.TrimEnd('\'),
+                $overrideRoot.TrimEnd('\'),
+                [StringComparison]::OrdinalIgnoreCase
+            )) {
+            throw 'CODEX_CARGO_HOME_OVERRIDE is only allowed to name a subst drive root mapped to .toolchain\cargo.'
+        }
+
+        $driveLetter = $overrideRoot.Substring(0, 1)
+        $substTarget = $null
+        foreach ($substEntry in @(& subst)) {
+            if ($substEntry -match '^(?<drive>[A-Za-z]):\\: => (?<target>.+)$' -and
+                $Matches.drive -ieq $driveLetter) {
+                $substTarget = $Matches.target
+                break
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($substTarget) -or
+            ![string]::Equals(
+                [IO.Path]::GetFullPath($substTarget).TrimEnd('\'),
+                $cargoHomeFullPath.TrimEnd('\'),
+                [StringComparison]::OrdinalIgnoreCase
+            )) {
+            throw 'CODEX_CARGO_HOME_OVERRIDE must map exactly to this workspace .toolchain\cargo directory.'
+        }
+        $env:CARGO_HOME = $overrideFullPath
+    }
+}
 $rustToolchainFile = Join-Path $repoRoot 'codex-rs\rust-toolchain.toml'
 $rustToolchainText = Get-Content -LiteralPath $rustToolchainFile -Raw -Encoding UTF8
 if ($rustToolchainText -notmatch '(?m)^channel\s*=\s*"(\d+\.\d+\.\d+)"\s*$') {

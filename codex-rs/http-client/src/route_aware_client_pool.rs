@@ -18,6 +18,7 @@ use crate::ClientRouteClass;
 use crate::HttpClient;
 use crate::HttpClientBuilder;
 use crate::HttpClientFactory;
+use crate::NetworkPolicy;
 use crate::NetworkPolicyDenied;
 use crate::OutboundProxyPolicy;
 use crate::OutboundProxyRoute;
@@ -44,6 +45,12 @@ enum SelectedTlsBackend {
     RustlsFallback,
 }
 
+#[derive(Default)]
+struct ClientBuildState {
+    #[cfg(unix)]
+    socket_identity: Option<(u64, u64, i64, i64)>,
+}
+
 /// Reuses transport clients by resolved route while selecting a route for every request URL.
 ///
 /// Resolves the initial route from the complete input URL, before reqwest handles URL credentials.
@@ -56,8 +63,9 @@ pub struct RouteAwareClientPool {
     pub(crate) client_builder: HttpClientBuilder,
     default_headers: HeaderMap,
     custom_ca_fallback: CustomCaFallback,
+    direct_proxy: bool,
     clients: Arc<Mutex<HashMap<OutboundProxyRoute, TransportClient>>>,
-    client_build: Arc<tokio::sync::Mutex<()>>,
+    client_build: Arc<tokio::sync::Mutex<ClientBuildState>>,
     rustls_clients: Option<RustlsClientCache>,
 }
 
@@ -232,6 +240,16 @@ impl RouteAwareClientPool {
         Self::with_builder(http_client_factory, route_class, HttpClientBuilder::new())
     }
 
+    /// A Unix socket supplies the peer, so neither proxies nor redirects apply.
+    #[cfg(unix)]
+    pub fn for_unix_socket(factory: HttpClientFactory, path: std::path::PathBuf) -> Self {
+        let mut pool =
+            Self::new_without_redirects_or_request_logging(factory, ClientRouteClass::Other)
+                .with_direct_proxy();
+        pool.client_builder.unix_socket = Some(path);
+        pool
+    }
+
     /// Creates a pool that returns redirect responses without following them.
     ///
     /// This applies both when reqwest owns redirect handling and when the pool follows redirects
@@ -289,6 +307,7 @@ impl RouteAwareClientPool {
             client_builder,
             default_headers,
             custom_ca_fallback: CustomCaFallback::Disabled,
+            direct_proxy: false,
             clients: Arc::new(Mutex::new(HashMap::new())),
             client_build: Arc::default(),
             rustls_clients: None,
@@ -326,6 +345,19 @@ impl RouteAwareClientPool {
         pool
     }
 
+    /// Bind an operation to the account that supplied its credentials while retaining the
+    /// caller's restrictions and the existing transport cache.
+    pub fn with_account_binding(&self, binding: &NetworkPolicy) -> Option<Self> {
+        let policy = self
+            .http_client_factory
+            .network_policy()
+            .clone()
+            .with_account_binding(binding)?;
+        let mut pool = self.clone();
+        pool.http_client_factory = pool.http_client_factory.with_network_policy(policy);
+        Some(pool)
+    }
+
     /// Retries recognized TLS protocol-negotiation failures once using rustls.
     ///
     /// Successful fallback is remembered for each HTTPS origin and resolved outbound route.
@@ -356,6 +388,12 @@ impl RouteAwareClientPool {
         if !self.http_client_factory.has_dedicated_proxy() {
             self.custom_ca_fallback = CustomCaFallback::LegacyTransportDefault;
         }
+        self
+    }
+
+    /// Uses direct routing without changing destination policy or TLS configuration.
+    pub fn with_direct_proxy(mut self) -> Self {
+        self.direct_proxy = true;
         self
     }
 
@@ -391,21 +429,6 @@ impl RouteAwareClientPool {
             HttpClientBuilder::new()
                 .default_headers(default_headers)
                 .with_chatgpt_cloudflare_cookie_store(),
-        )
-    }
-
-    /// Creates a no-redirect pool that retains the Cloudflare cookies required by ChatGPT
-    /// endpoints.
-    pub fn with_chatgpt_cloudflare_cookies_without_redirects(
-        http_client_factory: HttpClientFactory,
-        route_class: ClientRouteClass,
-    ) -> Self {
-        Self::with_builder(
-            http_client_factory,
-            route_class,
-            HttpClientBuilder::new()
-                .with_chatgpt_cloudflare_cookie_store()
-                .without_redirects(),
         )
     }
 
@@ -482,13 +505,39 @@ impl RouteAwareClientPool {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = io::Result<OutboundProxyRoute>>,
     {
-        let route = if self.custom_ca_fallback == CustomCaFallback::LegacyDirect {
-            OutboundProxyRoute::Direct
-        } else {
-            resolve_route(request_url.to_string())
-                .await
-                .map_err(RouteAwareClientPoolError::Resolve)?
-        };
+        let route =
+            if self.direct_proxy || self.custom_ca_fallback == CustomCaFallback::LegacyDirect {
+                OutboundProxyRoute::Direct
+            } else {
+                resolve_route(request_url.to_string())
+                    .await
+                    .map_err(RouteAwareClientPoolError::Resolve)?
+            };
+        #[cfg(unix)]
+        if let Some(path) = self.client_builder.unix_socket.clone() {
+            // SSH can replace the listener while the old keep-alive connection stays
+            // open. Serialize the identity check and eviction with transport builds.
+            let mut build = Arc::clone(&self.client_build).lock_owned().await;
+            let clients = Arc::clone(&self.clients);
+            tokio::task::spawn_blocking(move || {
+                use std::os::unix::fs::MetadataExt;
+                // Include ctime in case the filesystem recycles the inode.
+                let identity = std::fs::metadata(path)
+                    .ok()
+                    .map(|meta| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()));
+                if identity.is_none() || identity != build.socket_identity {
+                    clients
+                        .lock()
+                        .unwrap_or_else(|error| {
+                            panic!("route-aware client cache lock should not be poisoned: {error}")
+                        })
+                        .clear();
+                    build.socket_identity = identity;
+                }
+            })
+            .await
+            .map_err(RouteAwareClientPoolError::BuildTask)?;
+        }
         if let Some(rustls_clients) = self.rustls_clients.as_ref()
             && let Ok(url) = reqwest::Url::parse(request_url)
             && rustls_clients.requires_rustls(&url, &route)

@@ -31,6 +31,7 @@ use crate::connection::JsonRpcConnectionEvent;
 use crate::connection::JsonRpcTransport;
 use crate::connection::WEBSOCKET_KEEPALIVE_INTERVAL;
 use crate::noise_channel::InitiatorHandshake;
+use crate::noise_channel::NoiseChannelError;
 use crate::noise_channel::NoiseChannelIdentity;
 use crate::noise_channel::NoiseChannelPublicKey;
 use crate::noise_channel::NoiseTransport;
@@ -73,7 +74,7 @@ pub(crate) struct NoiseHarnessConnectionArgs {
 /// transport is ready for application messages.
 pub(crate) struct NoiseHarnessConnection {
     pub(crate) connection: JsonRpcConnection,
-    pub(crate) handshake_ready: oneshot::Receiver<()>,
+    pub(crate) handshake_ready: oneshot::Receiver<Result<(), ExecServerError>>,
     pub(crate) stream_id: String,
     pub(crate) handshake_started: Instant,
 }
@@ -123,9 +124,7 @@ where
     );
 
     let websocket_task = tokio::spawn(async move {
-        let mut handshake_ready_tx = Some(handshake_ready_tx);
         let mut websocket = stream;
-        // Readiness only carries success; record failures before that signal is dropped.
         let record_handshake_failure = |reason: &'static str| {
             tracing::event!(
                 name: "codex.exec_server.noise_handshake_failed",
@@ -143,6 +142,13 @@ where
             );
         };
 
+        // Dropping the readiness sender reports a disconnect. Only an authenticated
+        // registry rejection needs a distinct error to stop retries.
+        let fail_handshake = |kind, reason| {
+            record_handshake_failure(kind);
+            send_disconnected(&incoming_tx, &disconnected_tx, reason);
+        };
+
         // Bind the Noise transcript to the exact environment registration and
         // virtual relay stream before emitting any handshake bytes. A captured
         // handshake cannot be spliced onto a different routed connection.
@@ -156,10 +162,8 @@ where
         ) {
             Ok(handshake) => handshake,
             Err(error) => {
-                record_handshake_failure("handshake_start");
-                send_disconnected(
-                    &incoming_tx,
-                    &disconnected_tx,
+                fail_handshake(
+                    "handshake_start",
                     format!("failed to start Noise relay handshake: {error}"),
                 );
                 return;
@@ -192,10 +196,8 @@ where
         // create a plaintext or unauthenticated application path.
         let mut transport = loop {
             let Some(incoming_message) = websocket.next().await else {
-                record_handshake_failure("websocket_ended");
-                send_disconnected(
-                    &incoming_tx,
-                    &disconnected_tx,
+                fail_handshake(
+                    "websocket_ended",
                     "Noise relay websocket ended during handshake".to_string(),
                 );
                 return;
@@ -203,32 +205,25 @@ where
             let message = match incoming_message {
                 Ok(Message::Binary(payload)) => payload,
                 Ok(Message::Close(_)) => {
-                    record_handshake_failure("websocket_close");
-                    send_disconnected(
-                        &incoming_tx,
-                        &disconnected_tx,
+                    fail_handshake(
+                        "websocket_close",
                         "Noise relay websocket received close frame during handshake".to_string(),
                     );
                     return;
                 }
                 Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => continue,
                 Ok(Message::Text(_)) => {
-                    record_handshake_failure("unexpected_text");
-                    send_disconnected(
-                        &incoming_tx,
-                        &disconnected_tx,
+                    fail_handshake(
+                        "unexpected_text",
                         "Noise relay transport expects binary protobuf frames".to_string(),
                     );
                     return;
                 }
                 Err(error) => {
-                    record_handshake_failure(websocket_read_error_reason(&error));
-                    send_disconnected(
-                        &incoming_tx,
-                        &disconnected_tx,
-                        format!(
-                            "failed to read Noise relay websocket from {connection_label}: {error}"
-                        ),
+                    let kind = websocket_read_error_reason(&error);
+                    fail_handshake(
+                        kind,
+                        format!("failed to read Noise relay websocket from {connection_label}: {kind}"),
                     );
                     return;
                 }
@@ -236,10 +231,8 @@ where
             let frame = match decode_relay_message_frame(message.as_ref()) {
                 Ok(frame) => frame,
                 Err(error) => {
-                    record_handshake_failure("invalid_frame");
-                    send_disconnected(
-                        &incoming_tx,
-                        &disconnected_tx,
+                    fail_handshake(
+                        "invalid_frame",
                         format!("failed to parse Noise relay frame: {error}"),
                     );
                     return;
@@ -254,10 +247,8 @@ where
                     let response = match frame.into_handshake_payload() {
                         Ok(response) => response,
                         Err(error) => {
-                            record_handshake_failure("invalid_response");
-                            send_disconnected(
-                                &incoming_tx,
-                                &disconnected_tx,
+                            fail_handshake(
+                                "invalid_response",
                                 format!("invalid Noise relay handshake response: {error}"),
                             );
                             return;
@@ -276,16 +267,21 @@ where
                                 stream_id,
                                 "Noise harness handshake completed"
                             );
-                            if let Some(handshake_ready_tx) = handshake_ready_tx.take() {
-                                let _ = handshake_ready_tx.send(());
-                            }
+                            let _ = handshake_ready_tx.send(Ok(()));
                             break transport;
                         }
+                        Err(NoiseChannelError::RegistryAuthenticationRejected) => {
+                            record_handshake_failure("registry_authentication_rejected");
+                            let _ = handshake_ready_tx.send(Err(ExecServerError::EnvironmentRegistryAuth(
+                                "executor credentials rejected".to_string(),
+                            )));
+                            send_disconnected(&incoming_tx, &disconnected_tx,
+                                "environment registry rejected executor credentials".to_string());
+                            return;
+                        }
                         Err(error) => {
-                            record_handshake_failure("handshake_finish");
-                            send_disconnected(
-                                &incoming_tx,
-                                &disconnected_tx,
+                            fail_handshake(
+                                "handshake_finish",
                                 format!("Noise relay handshake failed: {error}"),
                             );
                             return;
@@ -293,10 +289,8 @@ where
                     }
                 }
                 Ok(RelayFrameBodyKind::Reset) => {
-                    record_handshake_failure("relay_reset");
-                    send_disconnected(
-                        &incoming_tx,
-                        &disconnected_tx,
+                    fail_handshake(
+                        "relay_reset",
                         NOISE_RELAY_RESET_DISCONNECT_REASON.to_string(),
                     );
                     return;
@@ -307,10 +301,8 @@ where
                     | RelayFrameBodyKind::Heartbeat,
                 ) => {}
                 Ok(RelayFrameBodyKind::Data) | Err(_) => {
-                    record_handshake_failure("unexpected_frame");
-                    send_disconnected(
-                        &incoming_tx,
-                        &disconnected_tx,
+                    fail_handshake(
+                        "unexpected_frame",
                         "Noise relay received data before handshake completion".to_string(),
                     );
                     return;

@@ -12,6 +12,7 @@ Scenario: Manual /compact with prior user history compacts existing history and 
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 02:message/user:
@@ -27,6 +28,7 @@ Scenario: Manual /compact with prior user history compacts existing history and 
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 02:message/user:
@@ -35,7 +37,8 @@ Scenario: Manual /compact with prior user history compacts existing history and 
     first manual turn
 04:message/assistant:
     FIRST_REPLY
-05:message/user:
+05:agent_message
+06:message/user:
     <SUMMARIZATION_PROMPT>
 
 ## Window 3 (after request 2: input diverged at item 04, settings changed (parallel_tool_calls, tools))
@@ -46,6 +49,7 @@ Scenario: Manual /compact with prior user history compacts existing history and 
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 02:message/user:
@@ -55,7 +59,8 @@ Scenario: Manual /compact with prior user history compacts existing history and 
 04:message/user:
     <COMPACTION_SUMMARY>
     FIRST_MANUAL_SUMMARY
-05:message/user:
+05:agent_message
+06:message/user:
     second manual turn
 
 ## Window 4 (after request 3: settings changed (parallel_tool_calls, tools))
@@ -66,6 +71,7 @@ Scenario: Manual /compact with prior user history compacts existing history and 
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 02:message/user:
@@ -75,11 +81,12 @@ Scenario: Manual /compact with prior user history compacts existing history and 
 04:message/user:
     <COMPACTION_SUMMARY>
     FIRST_MANUAL_SUMMARY
-05:message/user:
+05:agent_message
+06:message/user:
     second manual turn
-06:message/assistant:
+07:message/assistant:
     SECOND_LARGE_REPLY
-07:message/user:
+08:message/user:
     <SUMMARIZATION_PROMPT>
 
 ## Window 5 (after request 4: input diverged at item 01, settings changed (parallel_tool_calls, tools))
@@ -92,6 +99,7 @@ Scenario: Manual /compact with prior user history compacts existing history and 
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 03:message/user:
