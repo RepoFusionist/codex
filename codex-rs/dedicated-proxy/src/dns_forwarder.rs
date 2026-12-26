@@ -17,7 +17,7 @@
 //! Scope, deliberately narrow:
 //! * binds `127.0.0.1` on an ephemeral port - never port 53, never a wildcard address;
 //! * performs no system DNS, proxy or route changes of any kind;
-//! * carries no credentials and holds no state beyond an in-memory failure counter.
+//! * sends proxy credentials only to the local mixed listener.
 //!
 //! It does not authenticate callers: any process running as this user could reach it over
 //! loopback. That is why it is documented as "serves the kernel", not "private to the
@@ -25,7 +25,6 @@
 
 use anyhow::{Context, Result, bail};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -53,9 +52,6 @@ const MAX_ANSWERS: usize = 12;
 /// Concurrent upstream lookups. Beyond this a query fails fast instead of piling up.
 const MAX_IN_FLIGHT: usize = 32;
 
-/// Consecutive upstream failures after which the caller should stop using this resolver.
-pub const FAILURE_LIMIT: usize = 8;
-
 /// TTL handed back with each answer. Short enough that a recovering node is picked up
 /// quickly, long enough that the kernel does not re-query per connection.
 const ANSWER_TTL: u32 = 60;
@@ -63,7 +59,6 @@ const ANSWER_TTL: u32 = 60;
 /// A running forwarder. Dropping it stops the resolver task.
 pub struct Forwarder {
     address: SocketAddr,
-    failures: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -73,11 +68,6 @@ impl Forwarder {
         self.address
     }
 
-    /// Handle on the consecutive-failure counter. The caller watches it so it can fall back
-    /// before the kernel spends its whole timeout on a resolver that stopped answering.
-    pub fn failures_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.failures)
-    }
 }
 
 impl Drop for Forwarder {
@@ -98,9 +88,7 @@ pub async fn start(proxy_port: u16, password: &str) -> Result<Forwarder> {
         .local_addr()
         .context("cannot read the dedicated resolver port")?;
     let client = client(proxy_port, password)?;
-    let failures = Arc::new(AtomicUsize::new(0));
     let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
-    let counter = Arc::clone(&failures);
     let task = tokio::spawn(async move {
         // This task must never exit: losing it would leave the kernel without a resolver.
         // Every failure below is contained to a single query.
@@ -120,13 +108,12 @@ pub async fn start(proxy_port: u16, password: &str) -> Result<Forwarder> {
             let query = buffer[..length].to_vec();
             let socket = Arc::clone(&socket);
             let client = client.clone();
-            let counter = Arc::clone(&counter);
             let in_flight = Arc::clone(&in_flight);
             tokio::spawn(async move {
                 // Bound concurrent upstream work. Without this, a burst of names would open
                 // a matching burst of TLS connections through the kernel.
                 let response = match in_flight.try_acquire_owned() {
-                    Ok(_permit) => answer(&client, &query, &counter).await,
+                    Ok(_permit) => answer(&client, &query).await,
                     Err(_) => {
                         if query.len() >= 12 {
                             refuse(u16::from_be_bytes([query[0], query[1]]), 2)
@@ -143,7 +130,6 @@ pub async fn start(proxy_port: u16, password: &str) -> Result<Forwarder> {
     });
     Ok(Forwarder {
         address,
-        failures,
         task,
     })
 }
@@ -156,6 +142,7 @@ fn client(proxy_port: u16, password: &str) -> Result<reqwest::Client> {
         proxy = proxy.basic_auth("codex", password);
     }
     reqwest::Client::builder()
+        .no_proxy()
         .proxy(proxy)
         // A redirect to a plain http URL would fall outside `Proxy::https` and leave this
         // machine directly, which is exactly what this forwarder exists to avoid.
@@ -167,7 +154,7 @@ fn client(proxy_port: u16, password: &str) -> Result<reqwest::Client> {
 }
 
 /// Answers one query, returning the wire response (empty when the query is unusable).
-async fn answer(client: &reqwest::Client, query: &[u8], counter: &AtomicUsize) -> Vec<u8> {
+async fn answer(client: &reqwest::Client, query: &[u8]) -> Vec<u8> {
     let Some(parsed) = parse(query) else {
         // Unparseable datagrams still get a FORMERR so the caller fails fast instead of
         // waiting for its own timeout.
@@ -184,16 +171,8 @@ async fn answer(client: &reqwest::Client, query: &[u8], counter: &AtomicUsize) -
         return respond(query, &parsed, &[], 0);
     }
     match lookup(client, &parsed.name).await {
-        Ok((addresses, rcode)) => {
-            counter.store(0, Ordering::Relaxed);
-            respond(query, &parsed, &addresses, rcode)
-        }
-        Err(_) => {
-            // Count only real upstream/transport failures, so a name that genuinely does
-            // not exist never trips the fallback.
-            let _ = counter.fetch_add(1, Ordering::Relaxed);
-            respond(query, &parsed, &[], 2) // SERVFAIL -> kernel tries the next source
-        }
+        Ok((addresses, rcode)) => respond(query, &parsed, &addresses, rcode),
+        Err(_) => respond(query, &parsed, &[], 2), // SERVFAIL, no secondary resolver.
     }
 }
 

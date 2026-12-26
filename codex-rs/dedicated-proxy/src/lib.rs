@@ -12,7 +12,6 @@ use std::io::{IsTerminal, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -41,14 +40,8 @@ struct Runtime {
     controller_secret: String,
     proxy_port: u16,
     password: String,
-    dns_nameservers: Vec<String>,
     dns_bootstrap: Vec<String>,
-    /// Loopback resolver that reaches DoH through this kernel, if one could be started.
-    dns_resolver: Option<String>,
-    /// Consecutive failures of that resolver, shared with the running task.
-    dns_resolver_failures: Arc<AtomicUsize>,
-    /// Kept only so the resolver task lives as long as the runtime.
-    _resolver: Option<dns_forwarder::Forwarder>,
+    resolver: dns_forwarder::Forwarder,
     child: Mutex<Child>,
     #[cfg(windows)]
     bridge: Mutex<Option<desktop::BridgeLease>>,
@@ -92,31 +85,35 @@ pub fn active_proxy_url() -> Option<String> {
 /// A service entry point retains this lease for its entire network lifetime.
 pub async fn start_service_if_enabled(home: &Path) -> Result<Option<ServiceProxyGuard>> {
     let _start = SERVICE_START.lock().await;
-    let settings = storage::settings(home)?;
+    let settings = network_settings(home)?;
     if !settings.enabled {
         return Ok(None);
     }
+    let endpoint = storage::endpoint_for(&settings)?.context("missing service proxy endpoint")?;
     if let Some(existing) = SERVICE
         .lock()
         .map_err(|_| anyhow::anyhow!("service proxy lock failed"))?
         .as_ref()
         .and_then(Weak::upgrade)
     {
-        if existing.home != home {
-            bail!("a service proxy for another CODEX_HOME is already active");
+        if existing.home != home || existing.proxy_url != endpoint {
+            bail!("a different service proxy configuration is already active");
         }
         return Ok(Some(ServiceProxyGuard { _runtime: existing }));
     }
     let port = storage::effective_proxy_port(&settings);
-    let endpoint = storage::endpoint_for(&settings).context("missing service proxy endpoint")?;
     #[cfg(windows)]
-    let persistent = if desktop::needs_owned_kernel()? {
+    let persistent = if custom_distribution() || desktop::needs_owned_kernel()? {
         desktop::persistent::ready_for_desktop(port).await?
-    } else { false };
+    } else { None };
     #[cfg(not(windows))]
-    let persistent = false;
-    let owned = if persistent {
-        authenticate_service_endpoint(port, &storage::effective_proxy_password(&settings)).await?;
+    let persistent: Option<u32> = None;
+    let owned = if let Some(pid) = persistent {
+        authenticate_service_endpoint(
+            port,
+            storage::effective_proxy_password(&settings)?,
+            Some(pid),
+        ).await?;
         None
     } else if active_proxy_url().is_some() {
         start_if_enabled(home).await?
@@ -132,7 +129,11 @@ pub async fn start_service_if_enabled(home: &Path) -> Result<Option<ServiceProxy
                 "the desktop forwarding worker needs its own private kernel; another process holds the configured port (use a separate port for standalone services)"
             );
         }
-        authenticate_service_endpoint(port, &storage::effective_proxy_password(&settings)).await?;
+        authenticate_service_endpoint(
+            port,
+            storage::effective_proxy_password(&settings)?,
+            None,
+        ).await?;
         None
     } else {
         start_if_enabled(home).await?
@@ -149,7 +150,11 @@ pub async fn start_service_if_enabled(home: &Path) -> Result<Option<ServiceProxy
     Ok(Some(ServiceProxyGuard { _runtime: runtime }))
 }
 
-async fn authenticate_service_endpoint(port: u16, password: &str) -> Result<()> {
+async fn authenticate_service_endpoint(
+    port: u16,
+    password: &str,
+    expected_pid: Option<u32>,
+) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // The mixed listener authenticates before any CONNECT/UDP ASSOCIATE command.
     // Stop there: this proof is local and does not depend on upstream reachability.
@@ -157,6 +162,11 @@ async fn authenticate_service_endpoint(port: u16, password: &str) -> Result<()> 
         let mut stream =
             tokio::net::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
                 .await?;
+        // Validate the accepted server-side socket before sending any credentials.
+        #[cfg(windows)]
+        desktop::verify_peer(stream.local_addr()?.port(), port, expected_pid)?;
+        #[cfg(not(windows))]
+        let _ = expected_pid;
         stream.write_all(&[5, 1, 2]).await?;
         let mut reply = [0; 2];
         stream.read_exact(&mut reply).await?;
@@ -185,12 +195,23 @@ pub fn enabled(home: &Path) -> Result<bool> {
     Ok(storage::settings(home)?.enabled)
 }
 
-/// Fixed local endpoint for processes that should reuse the kernel another process
-/// already started, instead of starting a second one. Only disabled settings
-/// return `None`; unreadable or invalid configuration must never enable fallback.
+fn network_settings(home: &Path) -> Result<storage::Settings> {
+    checked_settings(home, custom_distribution())
+}
+
+fn checked_settings(home: &Path, required: bool) -> Result<storage::Settings> {
+    let settings = storage::settings(home)?;
+    if required && !settings.enabled {
+        bail!("dedicated proxy is missing or disabled; reapply the profile or restore the official CLI");
+    }
+    if settings.enabled {
+        storage::effective_proxy_password(&settings)?;
+    }
+    Ok(settings)
+}
+
 pub fn proxy_endpoint(home: &Path) -> Result<Option<String>> {
-    let settings = storage::settings(home).context("cannot load dedicated proxy configuration")?;
-    Ok(storage::endpoint_for(&settings))
+    storage::endpoint_for(&network_settings(home)?)
 }
 
 /// Returns the per-user Codex home used by the official desktop installation.
@@ -227,7 +248,11 @@ pub fn user_codex_home() -> Option<PathBuf> {
 /// Internal workers with an explicit home must use [`proxy_endpoint`] directly.
 pub fn configured_proxy_endpoint() -> Result<Option<String>> {
     let home = user_codex_home().context("cannot locate the default Codex home")?;
-    proxy_endpoint(&home)
+    let endpoint = proxy_endpoint(&home)?;
+    if custom_distribution() && endpoint != active_proxy_url() {
+        bail!("no authenticated proxy lease for this configuration");
+    }
+    Ok(endpoint)
 }
 
 pub fn custom_distribution() -> bool {
@@ -269,64 +294,18 @@ fn core_path() -> Result<PathBuf> {
 fn private_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
         .map_err(|_| anyhow::anyhow!("cannot create private kernel control client"))
 }
 
-/// Builds the kernel's `dns` section.
-///
-/// The kernel resolves a hostname locally before dialling the node, and a poisoned OS
-/// resolver makes every tunnel stall on a dead address until a retry re-resolves the name.
-/// The kernel cannot send DNS through a proxy, so instead it is pointed at a loopback
-/// resolver (see [`dns_forwarder`]) whose upstream DoH leaves through this very kernel -
-/// that is what puts the lookup on the far side of the node. An operator-supplied
-/// `dns_nameservers` list takes precedence when the forwarder could not start, and an
-/// explicitly empty list turns kernel-side resolution off altogether.
-///
-/// `proxy-server-nameserver` is what keeps that arrangement from deadlocking: the node's
-/// own host name must be resolved directly over plain domestic resolvers, because
-/// resolving it through the loopback resolver would require the very tunnel that requires
-/// the node's address first. Mihomo otherwise resolves the node host name with the
-/// default `nameserver`, which is exactly the loop observed in kernel logs
-/// (`dial CODEX: dns resolve failed` while every lookup queued behind the dead tunnel).
-fn dns_section(runtime: &Runtime) -> serde_json::Value {
-    // Stop pointing the kernel at the forwarder once it has failed repeatedly, so a dead
-    // resolver degrades to the operator's list instead of stalling every lookup.
-    let resolver = match runtime.dns_resolver.as_ref() {
-        Some(address)
-            if runtime.dns_resolver_failures.load(Ordering::Relaxed)
-                < dns_forwarder::FAILURE_LIMIT =>
-        {
-            Some(address.as_str())
-        }
-        _ => None,
-    };
-    dns_section_from(resolver, &runtime.dns_nameservers, &runtime.dns_bootstrap)
-}
-
-/// Pure form of [`dns_section`] so the invariants can be unit-tested without a live
-/// kernel runtime. `bootstrap` must be non-empty (guaranteed by
-/// [`storage::effective_dns_bootstrap`]).
-fn dns_section_from(
-    resolver: Option<&str>,
-    nameservers: &[String],
-    bootstrap: &[String],
-) -> serde_json::Value {
-    if resolver.is_none() && nameservers.is_empty() {
-        return json!({"enable": false});
-    }
-    let servers: Vec<String> = match resolver {
-        Some(address) => vec![format!("udp://{address}")],
-        None => nameservers.to_vec(),
-    };
-    // `default-nameserver` bootstraps operator-supplied DoH endpoints and is rejected by
-    // Mihomo when empty; `proxy-server-nameserver` pins the node's own host name to the
-    // same direct resolvers so it can never depend on the forwarder (see the doc comment
-    // on [`dns_section`]). Neither costs anything while the forwarder is in use.
+// Keep business lookups on the loopback forwarder even after repeated
+// failures. Only resolving the node itself may bootstrap outside the tunnel.
+fn dns_section_from(resolver: &str, bootstrap: &[String]) -> serde_json::Value {
     json!({"enable": true, "ipv6": false, "prefer-h3": false, "use-hosts": true,
-        "default-nameserver": bootstrap,
-        "proxy-server-nameserver": bootstrap, "nameserver": servers})
+        "default-nameserver": bootstrap, "proxy-server-nameserver": bootstrap,
+        "nameserver": [format!("udp://{resolver}")]})
 }
 
 fn configuration(runtime: &Runtime, node: &serde_yaml::Mapping) -> Result<String> {
@@ -338,11 +317,11 @@ fn configuration(runtime: &Runtime, node: &serde_yaml::Mapping) -> Result<String
         "port": 0, "socks-port": 0, "mixed-port": runtime.proxy_port,
         "redir-port": 0, "tproxy-port": 0, "allow-lan": false, "bind-address": "127.0.0.1",
         "mode": "rule", "log-level": "silent", "find-process-mode": "off",
-        "authentication": if runtime.password.is_empty() { Vec::<String>::new() } else { vec![format!("codex:{}", runtime.password)] },
+        "authentication": [format!("codex:{}", runtime.password)],
         "skip-auth-prefixes": [],
         "external-controller": runtime.controller, "secret": runtime.controller_secret,
         "tun": {"enable": false},
-        "dns": dns_section(runtime),
+        "dns": dns_section_from(&runtime.resolver.address().to_string(), &runtime.dns_bootstrap),
         "sniffer": {"enable": true, "parse-pure-ip": true,
             "sniff": {"TLS": {"ports": [443], "override-destination": true},
                 "HTTP": {"ports": [80], "override-destination": true},
@@ -356,7 +335,16 @@ fn configuration(runtime: &Runtime, node: &serde_yaml::Mapping) -> Result<String
     .map_err(|_| anyhow::anyhow!("cannot serialize private kernel configuration"))
 }
 
+#[cfg(windows)]
+fn verify_controller(runtime: &Runtime) -> Result<()> {
+    let child = runtime.child.lock()
+        .map_err(|_| anyhow::anyhow!("kernel process lock failed"))?;
+    desktop::verify_controller(&runtime.controller, child.id())
+}
+
 async fn apply_node(runtime: &Runtime, node: &serde_yaml::Mapping) -> Result<()> {
+    #[cfg(windows)]
+    verify_controller(runtime)?;
     let payload = configuration(runtime, node)?;
     let response = private_client()?
         .put(format!("http://{}/configs?force=true", runtime.controller))
@@ -377,7 +365,7 @@ async fn apply_node(runtime: &Runtime, node: &serde_yaml::Mapping) -> Result<()>
 
 pub async fn start_if_enabled(home: &Path) -> Result<Option<ProxyGuard>> {
     let _start = START.lock().await;
-    let mut settings = storage::settings(home)?;
+    let mut settings = network_settings(home)?;
     if !settings.enabled {
         return Ok(None);
     }
@@ -387,8 +375,8 @@ pub async fn start_if_enabled(home: &Path) -> Result<Option<ProxyGuard>> {
         .as_ref()
         .and_then(Weak::upgrade)
     {
-        if existing.home != home {
-            bail!("a dedicated proxy for another CODEX_HOME is already active");
+        if existing.home != home || storage::endpoint_for(&settings)?.as_ref() != Some(&existing.proxy_url) {
+            bail!("a different dedicated proxy configuration is already active");
         }
         return Ok(Some(ProxyGuard(existing)));
     }
@@ -400,6 +388,7 @@ pub async fn start_if_enabled(home: &Path) -> Result<Option<ProxyGuard>> {
                 .filter(|cache| cache.subscription == config.url);
             match fallback {
                 Some(cache) => cache.node,
+                None if custom_distribution() => bail!("refresh the subscription in the configurator before starting the proxy"),
                 None => match storage::download_selected(&config, None).await {
                     Ok(cache) => {
                         // The plain JSON file is the source of truth; the cache only
@@ -450,27 +439,9 @@ pub async fn start_if_enabled(home: &Path) -> Result<Option<ProxyGuard>> {
         TcpListener::bind("127.0.0.1:0").context("cannot reserve private control port")?;
     let controller = control_listener.local_addr()?.to_string();
     let secret = random_secret();
-    let password = storage::effective_proxy_password(&settings);
-    // Start the loopback resolver before the kernel exists: it binds a port now and only
-    // needs the kernel once a query actually arrives. An explicitly empty `dns_nameservers`
-    // is the operator's opt-out from kernel-side resolution, forwarder included.
-    let kernel_dns = !storage::effective_dns_nameservers(&settings).is_empty();
-    let mut resolver = None;
-    let mut resolver_failures = Arc::new(AtomicUsize::new(0));
-    if kernel_dns {
-        match dns_forwarder::start(proxy_port, &password).await {
-            Ok(value) => {
-                resolver_failures = value.failures_counter();
-                resolver = Some(value);
-            }
-            Err(error) => {
-                // Degrade to the configured resolvers, but leave a trace: a silent failure
-                // here looks like "DNS is slow" and is otherwise impossible to diagnose.
-                settings.last_error = Some(format!("dedicated resolver unavailable: {error}"));
-                let _ = storage::save_settings(home, &settings);
-            }
-        }
-    }
+    let password = storage::effective_proxy_password(&settings)?.to_owned();
+    let resolver = dns_forwarder::start(proxy_port, &password)
+        .await.context("cannot start tunnel DNS forwarder")?;
     let bootstrap = serde_json::to_string(&json!({
         "port": 0, "socks-port": 0, "mixed-port": 0, "allow-lan": false,
         "bind-address": "127.0.0.1", "log-level": "silent", "mode": "rule", "find-process-mode": "off",
@@ -505,20 +476,13 @@ pub async fn start_if_enabled(home: &Path) -> Result<Option<ProxyGuard>> {
     };
     let runtime = Arc::new(Runtime {
         home: home.to_owned(),
-        proxy_url: if password.is_empty() {
-            format!("http://127.0.0.1:{proxy_port}")
-        } else {
-            format!("http://codex:{password}@127.0.0.1:{proxy_port}")
-        },
+        proxy_url: format!("http://codex:{password}@127.0.0.1:{proxy_port}"),
         controller,
         controller_secret: secret,
         proxy_port,
         password,
-        dns_nameservers: storage::effective_dns_nameservers(&settings),
         dns_bootstrap: storage::effective_dns_bootstrap(&settings),
-        dns_resolver: resolver.as_ref().map(|value| value.address().to_string()),
-        dns_resolver_failures: resolver_failures,
-        _resolver: resolver,
+        resolver,
         child: Mutex::new(child),
         #[cfg(windows)]
         bridge: Mutex::new(None),
@@ -537,6 +501,11 @@ pub async fn start_if_enabled(home: &Path) -> Result<Option<ProxyGuard>> {
             .is_some()
         {
             bail!("dedicated Mihomo core exited during startup");
+        }
+        #[cfg(windows)]
+        if verify_controller(&runtime).is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
         }
         if let Ok(response) = client
             .get(format!("http://{}/version", runtime.controller))
@@ -566,24 +535,9 @@ pub async fn start_if_enabled(home: &Path) -> Result<Option<ProxyGuard>> {
         bail!("dedicated Mihomo startup timed out");
     }
     apply_node(&runtime, &initial_node).await?;
-    if runtime.password.is_empty() {
-        // Desktop HTTP proxies do not support credentials embedded in the URL.
-        // Check only the local listener; do not generate an upstream probe.
-        std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], proxy_port)),
-            Duration::from_secs(1),
-        )
-        .context("dedicated desktop proxy listener did not start")?;
-    } else {
-        let listener_probe = client
-            .get(format!("http://127.0.0.1:{proxy_port}/"))
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("dedicated Mihomo proxy listener did not start"))?;
-        if listener_probe.status() != reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            bail!("dedicated Mihomo proxy authentication check failed");
-        }
-    }
+    let pid = runtime.child.lock()
+        .map_err(|_| anyhow::anyhow!("kernel process lock failed"))?.id();
+    authenticate_service_endpoint(proxy_port, &runtime.password, Some(pid)).await?;
     *ACTIVE
         .lock()
         .map_err(|_| anyhow::anyhow!("proxy runtime lock failed"))? =
@@ -724,6 +678,8 @@ impl ProxyGuard {
     }
     /// Aggregate only: never return destinations, node parameters, or authentication headers.
     pub async fn connection_count(&self) -> Result<usize> {
+        #[cfg(windows)]
+        verify_controller(&self.0)?;
         let response = private_client()?
             .get(format!("http://{}/connections", self.0.controller))
             .bearer_auth(&self.0.controller_secret)
@@ -743,6 +699,11 @@ impl ProxyGuard {
 
 pub async fn manage(home: &Path, action: &str, from_stdin: bool) -> Result<serde_json::Value> {
     let mut settings = storage::settings(home)?;
+    if matches!(action, "configure" | "import" | "enable" | "vps-import")
+        && storage::effective_proxy_password(&settings).is_err()
+    {
+        settings.proxy_password = Some(random_secret());
+    }
     match action {
         "configure" | "import" => {
             let input = if from_stdin || !std::io::stdin().is_terminal() {
@@ -895,6 +856,7 @@ mod tests {
     fn invalid_proxy_settings_do_not_select_the_disabled_route() {
         let home = tempfile::tempdir().unwrap();
         assert!(proxy_endpoint(home.path()).unwrap().is_none());
+        assert!(checked_settings(home.path(), true).is_err());
         let directory = storage::directory(home.path());
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("settings.json"), "PRIVATE_INVALID_SETTINGS").unwrap();
@@ -903,10 +865,12 @@ mod tests {
         for enabled in [true, false] {
             storage::save_settings(home.path(), &storage::Settings {
                 enabled,
+                proxy_password: Some(random_secret()),
                 updated_at: storage::now(),
                 ..Default::default()
             }).unwrap();
             assert_eq!(proxy_endpoint(home.path()).unwrap().is_some(), enabled);
+            assert_eq!(checked_settings(home.path(), true).is_ok(), enabled);
         }
     }
 
@@ -954,6 +918,29 @@ mod tests {
         (port, worker)
     }
 
+    #[test]
+    fn missing_or_invalid_key_never_selects_a_shared_credential() {
+        for password in [None, Some(String::new()), Some("z".repeat(64))] {
+            let settings = storage::Settings {
+                enabled: true, proxy_password: password, ..Default::default()
+            };
+            assert!(storage::endpoint_for(&settings).is_err());
+        }
+        assert_ne!(random_secret(), random_secret());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unrelated_listener_receives_no_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(authenticate_service_endpoint(port, &random_secret(), None).await.is_err());
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn service_lease_reuses_authenticated_listener_and_releases_endpoint() {
         let (port, worker) = local_proxy_fixture(2, 0);
@@ -963,6 +950,7 @@ mod tests {
             &storage::Settings {
                 enabled: true,
                 proxy_port: port,
+                proxy_password: Some(random_secret()),
                 ..Default::default()
             },
         )
@@ -990,7 +978,7 @@ mod tests {
         for (method, status) in [(2, 1), (0, 0), (255, 0)] {
             let (port, worker) = local_proxy_fixture(method, status);
             assert!(
-                authenticate_service_endpoint(port, "fixture-password")
+                authenticate_service_endpoint(port, "fixture-password", Some(std::process::id()))
                     .await
                     .is_err()
             );
@@ -1026,6 +1014,7 @@ mod tests {
                 enabled: true,
                 mode: storage::Mode::Subscription,
                 proxy_port: fixture_port,
+                proxy_password: Some(random_secret()),
                 dns_nameservers: Some(vec![]),
                 updated_at: storage::now(),
                 last_error: None,
@@ -1080,7 +1069,7 @@ mod tests {
     fn dns_section_never_resolves_the_node_through_the_forwarder() {
         let bootstrap = vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()];
         // Forwarder running: only client names go through the loopback resolver ...
-        let value = dns_section_from(Some("127.0.0.1:52220"), &[], &bootstrap);
+        let value = dns_section_from("127.0.0.1:52220", &bootstrap);
         assert_eq!(value["enable"], json!(true));
         assert_eq!(value["nameserver"][0], "udp://127.0.0.1:52220");
         // ... while the node's own host name resolves directly: pointing it at the
@@ -1093,17 +1082,6 @@ mod tests {
             value["default-nameserver"],
             json!(["223.5.5.5", "119.29.29.29"])
         );
-        // A failed forwarder degrades to the operator's DoH list, same guarantees.
-        let value = dns_section_from(None, &["https://doh.pub/dns-query".to_string()], &bootstrap);
-        assert_eq!(value["nameserver"], json!(["https://doh.pub/dns-query"]));
-        assert_eq!(
-            value["proxy-server-nameserver"],
-            json!(["223.5.5.5", "119.29.29.29"])
-        );
-        // No resolver and no operator list disables kernel-side resolution entirely.
-        assert_eq!(
-            dns_section_from(None, &[], &bootstrap),
-            json!({"enable": false})
-        );
+        assert_eq!(value["nameserver"], json!(["udp://127.0.0.1:52220"]));
     }
 }

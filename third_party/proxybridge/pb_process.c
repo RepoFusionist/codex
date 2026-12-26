@@ -1,5 +1,6 @@
 #include "pb_internal.h"
 #include <sddl.h>
+#include <tlhelp32.h>
 
 static PSID dedicated_owner_sid = NULL;
 PROXYBRIDGE_API BOOL ProxyBridge_SetOwnerSid(const char *sid)
@@ -11,7 +12,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_SetOwnerSid(const char *sid)
     return TRUE;
 }
 
-static BOOL dedicated_process_owner(HANDLE process)
+static BOOL dedicated_process_owner(HANDLE process, BOOL *identified)
 {
     HANDLE token = NULL;
     DWORD size = 0;
@@ -19,8 +20,10 @@ static BOOL dedicated_process_owner(HANDLE process)
     if (dedicated_owner_sid == NULL || !OpenProcessToken(process, TOKEN_QUERY, &token)) return FALSE;
     GetTokenInformation(token, TokenUser, NULL, 0, &size);
     TOKEN_USER *user = (TOKEN_USER *)malloc(size);
-    if (user != NULL && GetTokenInformation(token, TokenUser, user, size, &size))
+    if (user != NULL && GetTokenInformation(token, TokenUser, user, size, &size)) {
+        *identified = TRUE;
         allowed = EqualSid(user->User.Sid, dedicated_owner_sid);
+    }
     free(user);
     CloseHandle(token);
     return allowed;
@@ -51,13 +54,10 @@ void *pidtbl_reserve(DWORD need)
     return g_pidtbl_buf;
 }
 
-DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port)
+// PID decisions must follow the full TCP tuple, including simultaneous
+// connections reusing the same local port. A port-only cache cannot do this.
+DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port, UINT32 dst, UINT16 dp)
 {
-    // check cache first
-    DWORD cached_pid = get_cached_pid(src_ip, src_port, FALSE);
-    if (cached_pid != 0)
-        return cached_pid;
-
     DWORD size = 0;
     DWORD pid = 0;
 
@@ -83,17 +83,13 @@ DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port)
     {
         MIB_TCPROW_OWNER_PID *row = &tcp_table->table[i];
 
-        if (row->dwLocalAddr == src_ip &&
-            ntohs((UINT16)row->dwLocalPort) == src_port)
+        if (row->dwLocalAddr == src_ip && row->dwRemoteAddr == dst &&
+            ntohs((UINT16)row->dwRemotePort) == dp && ntohs((UINT16)row->dwLocalPort) == src_port)
         {
             pid = row->dwOwningPid;
             break;
         }
     }
-
-    // store cache the result
-    if (pid != 0)
-        cache_pid(src_ip, src_port, pid, FALSE);
 
     return pid;
 }
@@ -101,10 +97,6 @@ DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port)
 // Get process ID for UDP connection
 DWORD get_process_id_from_udp_connection(UINT32 src_ip, UINT16 src_port)
 {
-    DWORD cached_pid = get_cached_pid(src_ip, src_port, TRUE);
-    if (cached_pid != 0)
-        return cached_pid;
-
     DWORD size = 0;
     DWORD pid = 0;
 
@@ -156,13 +148,11 @@ DWORD get_process_id_from_udp_connection(UINT32 src_ip, UINT16 src_port)
         }
     }
 
-    if (pid != 0)
-        cache_pid(src_ip, src_port, pid, TRUE);
 
     return pid;
 }
 
-DWORD get_process_id_from_connection_v6(const UINT8 src_ip6[16], UINT16 src_port)
+DWORD get_process_id_from_connection_v6(const UINT8 src_ip6[16], UINT16 src_port, const UINT8 dst[16], UINT16 dp)
 {
     DWORD size = 0, pid = 0;
 
@@ -176,6 +166,7 @@ DWORD get_process_id_from_connection_v6(const UINT8 src_ip6[16], UINT16 src_port
         {
             MIB_TCP6ROW_OWNER_PID *row = &tcp_table->table[i];
             if (ntohs((UINT16)row->dwLocalPort) == src_port &&
+                ntohs((UINT16)row->dwRemotePort) == dp && memcmp(row->ucRemoteAddr, dst, 16) == 0 &&
                 memcmp(row->ucLocalAddr, src_ip6, 16) == 0)
             {
                 pid = row->dwOwningPid;
@@ -211,41 +202,66 @@ DWORD get_process_id_from_udp_connection_v6(const UINT8 src_ip6[16], UINT16 src_
     return pid;   // buffer is reused, not freed
 }
 
-BOOL get_process_name_from_pid(DWORD pid, char *name, DWORD name_size)
+// Return a separate denial signal when the registered image is known but
+// its user token cannot be verified. Never proxy an unverified identity.
+BOOL pb_identify(DWORD pid, char *name, DWORD name_size, BOOL *deny)
 {
-    HANDLE hProcess;
-    WCHAR full_path_w[MAX_PATH];
-    DWORD path_len = MAX_PATH;
-
-    if (pid == 0)
-    {
-        return FALSE;
-    }
-
-    // ERROR in getting process name for PID 4 reserved by system
-    // SMB is managed by system process
-    if (pid == 4)
-    {
+    *deny = FALSE;
+    if (!pid) return FALSE;
+    if (pid == 4) {
         strncpy_s(name, name_size, "System", _TRUNCATE);
         return TRUE;
     }
-
-    hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (hProcess == NULL)
-    {
-        return FALSE;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process != NULL) {
+        WCHAR path[MAX_PROCESS_NAME];
+        DWORD len = MAX_PROCESS_NAME;
+        BOOL identified = FALSE;
+        BOOL owner = dedicated_process_owner(process, &identified);
+        BOOL valid = QueryFullProcessImageNameW(process, 0, path, &len) &&
+            WideCharToMultiByte(CP_UTF8, 0, path, -1, name, (int)name_size, NULL, NULL) > 0;
+        CloseHandle(process);
+        if (identified && !owner) {
+            // Positively outside the owner scope. Avoid repeated PID-table
+            // retries for every datagram of unrelated system services.
+            name[0] = '\0';
+            return TRUE;
+        }
+        if (valid) {
+            *deny = !owner && pb_protected_image(name);
+            return owner;
+        }
     }
-
-    if (dedicated_process_owner(hProcess) && QueryFullProcessImageNameW(hProcess, 0, full_path_w, &path_len))
-    {
-        // Convert wide string to UTF-8 so Chinese/non-ASCII paths are preserved
-        int converted = WideCharToMultiByte(CP_UTF8, 0, full_path_w, -1, name, (int)name_size, NULL, NULL);
-        CloseHandle(hProcess);
-        return converted > 0;
+    // QueryFullProcessImageName may fail when the PID table is still valid.
+    // A basename is sufficient only to deny, never to grant or redirect.
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return FALSE;
+    PROCESSENTRY32W entry = {0};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (entry.th32ProcessID != pid) continue;
+        if (WideCharToMultiByte(CP_UTF8, 0, entry.szExeFile, -1, name, (int)name_size, NULL, NULL)) {
+            AcquireSRWLockShared(&g_rules_lock);
+            for (PROCESS_RULE *rule = rules_list; rule; rule = rule->next) {
+                const char *base = strrchr(rule->process_name, '\\');
+                if (rule->enabled && rule->action != RULE_ACTION_DIRECT &&
+                    !_stricmp(base ? base + 1 : rule->process_name, name)) {
+                    *deny = TRUE;
+                    break;
+                }
+            }
+            ReleaseSRWLockShared(&g_rules_lock);
+        }
+        break;
     }
-
-    CloseHandle(hProcess);
+    CloseHandle(snapshot);
     return FALSE;
+}
+
+BOOL get_process_name_from_pid(DWORD pid, char *name, DWORD name_size)
+{
+    BOOL deny;
+    return pb_identify(pid, name, name_size, &deny);
 }
 
 //  cache pid

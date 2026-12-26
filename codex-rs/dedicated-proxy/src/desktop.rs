@@ -1,6 +1,8 @@
 //! Administrator packet forwarding for an unchanged, installed desktop executable.
 //! Credentials stay in the user's protected runtime directory, never in arguments.
 mod session;
+mod peer;
+pub(super) use peer::{verify_controller, verify_peer};
 mod identity_acl;
 mod relay_firewall;
 pub(crate) mod persistent;
@@ -126,8 +128,7 @@ fn distribution() -> Result<(PathBuf, Distribution)> {
         bail!("unsupported desktop package family");
     }
     // The official MSIX package changes its versioned install directory on every
-    // update. Keep the package family as the stable identity and resolve the
-    // current highest x64 package whenever a desktop identity is needed.
+    // update. Resolve the active package before considering staged directories.
     let current = resolve_desktop_executable(family, Some(&config.desktop_executable))?;
     if !same_path(&current, &config.desktop_executable) {
         config.desktop_sha256 = file_sha256(&current)?;
@@ -277,17 +278,32 @@ fn package_executable(root: PathBuf) -> Option<PathBuf> {
     executable.is_file().then_some(executable)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DesktopSource {
+    Store,
+    Configured,
+    Registered,
+    Running,
+}
+
 struct DesktopCandidate {
     version: [u64; 4],
     executable: PathBuf,
-    running: bool,
+    source: DesktopSource,
+}
+
+fn preferred_desktop(candidates: Vec<DesktopCandidate>) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .max_by_key(|candidate| (candidate.source, candidate.version))
+        .map(|candidate| candidate.executable)
 }
 
 fn add_desktop_candidate(
     candidates: &mut Vec<DesktopCandidate>,
     executable: PathBuf,
     family: &str,
-    running: bool,
+    source: DesktopSource,
 ) {
     let Some(app_directory) = executable.parent() else {
         return;
@@ -311,13 +327,13 @@ fn add_desktop_candidate(
         .iter_mut()
         .find(|candidate| same_path(&candidate.executable, &executable))
     {
-        existing.running |= running;
+        existing.source = existing.source.max(source);
         return;
     }
     candidates.push(DesktopCandidate {
         version,
         executable,
-        running,
+        source,
     });
 }
 
@@ -341,7 +357,7 @@ fn collect_running_desktop_candidates(
         if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case("ChatGPT.exe")
         {
             if let Ok(path) = image(entry.th32ProcessID) {
-                add_desktop_candidate(candidates, path, family, true);
+                add_desktop_candidate(candidates, path, family, DesktopSource::Running);
             }
         }
         available = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
@@ -353,6 +369,16 @@ fn collect_running_desktop_candidates(
 
 fn resolve_desktop_executable(family: &str, fallback: Option<&Path>) -> Result<PathBuf> {
     let mut candidates = Vec::new();
+    if let Some(path) = fallback {
+        add_desktop_candidate(&mut candidates, path.to_owned(), family, DesktopSource::Configured);
+    }
+    // LocalSystem has its own package graph and sees desktops from other users.
+    // The protected service configuration was verified for the installing user.
+    if let Some(configured) = candidates.first()
+        && current_sid()? == "S-1-5-18"
+    {
+        return Ok(configured.executable.clone());
+    }
     // Keep forwarding the process that is actually running until it exits. This
     // prevents an update from switching rules away from the old process halfway
     // through an MSIX replacement.
@@ -361,38 +387,64 @@ fn resolve_desktop_executable(family: &str, fallback: Option<&Path>) -> Result<P
         for full_name in names {
             if let Ok(root) = package_path(&full_name) {
                 if let Some(executable) = package_executable(root) {
-                    add_desktop_candidate(&mut candidates, executable, family, false);
+                    add_desktop_candidate(&mut candidates, executable, family, DesktopSource::Registered);
                 }
             }
         }
     }
-    // GetPackagesByPackageFamily is user-scoped. The SYSTEM service may not
-    // have a package graph, so use the protected WindowsApps store as a
-    // read-only fallback for the same exact package family.
+    if let Some(selected) = preferred_desktop(candidates) {
+        return Ok(selected);
+    }
+    // WindowsApps can contain a higher, staged version that hasn't been
+    // registered yet. Only scan it when no validated identity is available.
+    let mut candidates = Vec::new();
     for windows_apps in windows_apps_roots() {
         if let Ok(entries) = std::fs::read_dir(windows_apps) {
             for entry in entries.flatten() {
                 if let Some(executable) = package_executable(entry.path()) {
-                    add_desktop_candidate(&mut candidates, executable, family, false);
+                    add_desktop_candidate(&mut candidates, executable, family, DesktopSource::Store);
                 }
             }
         }
     }
-    // The saved path is deliberately last-resort only. It still passes the
-    // same package-family and WindowsApps checks, so a stale or foreign path
-    // cannot become a valid candidate merely because it is in the JSON file.
-    if let Some(path) = fallback {
-        add_desktop_candidate(&mut candidates, path.to_owned(), family, false);
+    preferred_desktop(candidates).context("official Codex desktop package was not found")
+}
+
+#[cfg(test)]
+mod desktop_selection_tests {
+    use super::*;
+
+    fn candidate(source: DesktopSource, build: u64) -> DesktopCandidate {
+        DesktopCandidate {
+            source,
+            version: [26, build, 0, 0],
+            executable: PathBuf::from(build.to_string()),
+        }
     }
-    let running = candidates.iter().filter(|candidate| candidate.running);
-    if let Some(candidate) = running.max_by_key(|candidate| candidate.version) {
-        return Ok(candidate.executable.clone());
+
+    #[test]
+    fn staged_update_does_not_override_service_registration() {
+        let selected = preferred_desktop(vec![
+            candidate(DesktopSource::Configured, 1209),
+            candidate(DesktopSource::Store, 1212),
+        ]);
+        assert_eq!(selected, Some(PathBuf::from("1209")));
     }
-    candidates
-        .into_iter()
-        .max_by_key(|candidate| candidate.version)
-        .map(|candidate| candidate.executable)
-        .context("official Codex desktop package was not found")
+
+    #[test]
+    fn running_then_registered_then_configured_with_version_tiebreaker() {
+        let mut candidates = vec![
+            candidate(DesktopSource::Configured, 1215),
+            candidate(DesktopSource::Registered, 1212),
+            candidate(DesktopSource::Registered, 1210),
+        ];
+        assert_eq!(preferred_desktop(candidates), Some(PathBuf::from("1212")));
+        candidates = vec![
+            candidate(DesktopSource::Registered, 1212),
+            candidate(DesktopSource::Running, 1209),
+        ];
+        assert_eq!(preferred_desktop(candidates), Some(PathBuf::from("1209")));
+    }
 }
 
 fn image(pid: u32) -> Result<PathBuf> {
@@ -646,7 +698,7 @@ fn status(
         "desktop_pid": session.desktop_pid, "desktop_started": session.desktop_started,
         "bridge_pid": bridge_pid, "bridge_started": bridge_started,
         "proxy_port": request.map(|r| r.proxy_port), "session_shared": true,
-        "tcp_ports": [53, 80, 443], "quic_blocked": false,
+        "tcp_ports": "*", "outbound_guard": false, "quic_blocked": false,
         "dns_scope": "matched-process-only", "system_dns_service_intercepted": false,
         "udp_proxied": state == "running", "udp_direct_fallback": false,
         "timestamp": super::storage::now(), "error": error});
@@ -853,6 +905,17 @@ impl ForwardingGuard {
         if port == 0 { bail!("TCP relay listener is not ready"); }
         Ok(port)
     }
+    pub(super) fn arm_service_guard(&self, cli: &Path, sid: &str) -> Result<()> {
+        let pointer = unsafe { GetProcAddress(self._module, c"ProxyBridge_ArmGuard".as_ptr().cast()) }
+            .context("missing outbound guard entrypoint")?;
+        let arm = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize,
+                unsafe extern "C" fn(*const u16, *const u16, *const u16) -> u32>(pointer)
+        };
+        let result = unsafe { arm(wide(&self.desktop_executable).as_ptr(), wide(cli).as_ptr(), wide(sid).as_ptr()) };
+        if result != 0 { bail!("outbound protection failed ({result:#x})"); }
+        Ok(())
+    }
     pub(super) fn ready(&self) {
         if let Some(ready) = self.upstream_ready { unsafe { ready(1); } }
     }
@@ -866,7 +929,7 @@ impl ForwardingGuard {
         let process = CString::new(next.to_string_lossy().as_bytes())?;
         let hosts = CString::new("*")?;
         let domains = CString::new("")?;
-        let tcp_ports = CString::new("53;80;443")?;
+        let tcp_ports = CString::new("*")?;
         let udp_ports = CString::new("*")?;
         unsafe {
             if edit_rule(self.desktop_tcp_rule, process.as_ptr(), hosts.as_ptr(), tcp_ports.as_ptr(), domains.as_ptr(), 0, 0, self.desktop_tcp_proxy) == 0
@@ -961,13 +1024,13 @@ pub(super) fn start_forwarding(port: u16, password: &str, owner_sid: &str, initi
     unsafe { upstream_ready(i32::from(initially_ready)); }
     let sid = CString::new(owner_sid)?;
     let process = CString::new(config.desktop_executable.to_string_lossy().as_bytes())?;
-    // The CLI itself owns service-owned channels that deliberately bypass the in-process
-    // dedicated proxy (remote exec-server/cloud environments, telemetry). Those connections
-    // would otherwise leave the machine directly and stall on handshake in restricted
-    // networks. Cover the CLI executable with the same forwarding rule so every outbound
-    // TCP 80/443 from this distribution reaches the local kernel. The kernel binary has a
-    // different file name, so it is never matched and cannot loop through itself.
+    // Match all ports for these exact images. Mihomo is a separate executable.
     let cli = CString::new(directory.join("codex.exe").to_string_lossy().as_bytes())?;
+    if process.as_bytes().len() >= 1024 || cli.as_bytes().len() >= 1024
+        || process.as_bytes().contains(&b';') || cli.as_bytes().contains(&b';')
+    {
+        bail!("image path cannot be represented by an exact forwarding rule");
+    }
     let password = CString::new(password)?;
     unsafe {
         if set_owner(sid.as_ptr()) == 0 {
@@ -993,7 +1056,7 @@ pub(super) fn start_forwarding(port: u16, password: &str, owner_sid: &str, initi
         let desktop_tcp_rule = add_rule(
             process.as_ptr(),
             c"*".as_ptr(),
-            c"53;80;443".as_ptr(),
+            c"*".as_ptr(),
             c"".as_ptr(),
             0,
             0,
@@ -1011,7 +1074,7 @@ pub(super) fn start_forwarding(port: u16, password: &str, owner_sid: &str, initi
         let cli_tcp_rule = add_rule(
             cli.as_ptr(),
             c"*".as_ptr(),
-            c"53;80;443".as_ptr(),
+            c"*".as_ptr(),
             c"".as_ptr(),
             0,
             0,

@@ -10,6 +10,7 @@ internal static class ProxyConfiguration
         RuntimeModeInstaller.Normalize(installationMode);
         NodeCatalog.Validate(selected.Data); // Also normalize nodes loaded by the fallback UI from old caches.
         RuntimeModeInstaller.Preflight(installationMode);
+        desktop = DesktopLocator.ResolveForInstall(desktop);
         DesktopLocator.Verify(desktop);
         // Service mode extracts once into the protected destination in the
         // elevated helper, rather than leaving a duplicate in LocalAppData.

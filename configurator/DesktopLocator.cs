@@ -9,9 +9,27 @@ internal static class DesktopLocator
 
     internal static string? Find()
     {
+        // WindowsApps also contains staged updates and packages for other users.
+        return Newest(RunningPackageExecutables()) ?? Newest(RegisteredPackageExecutables()) ?? FindInStore();
+    }
+
+    internal static string ResolveForInstall(string selected)
+    {
+        // Saved MSIX paths change on update. Keep manually selected non-store installations.
+        if (!IsPackageExecutable(selected, out _)) return selected;
+        return Newest(RegisteredPackageExecutables()) ?? selected;
+    }
+
+    private static string? Newest(IEnumerable<string> paths)
+    {
         var candidates = new List<(Version Version, string Path)>();
-        foreach (var path in RegisteredPackageExecutables()) AddCandidate(candidates, path);
-        foreach (var path in RunningPackageExecutables()) AddCandidate(candidates, path);
+        foreach (var path in paths) AddCandidate(candidates, path);
+        return candidates.OrderByDescending(candidate => candidate.Version).FirstOrDefault().Path;
+    }
+
+    private static string? FindInStore()
+    {
+        var candidates = new List<(Version Version, string Path)>();
         foreach (var root in WindowsAppsRoots())
         {
             try
@@ -97,14 +115,21 @@ internal static class DesktopLocator
         return roots;
     }
 
-    private static void AddCandidate(List<(Version Version, string Path)> candidates, string? executable)
+    private static bool IsPackageExecutable(string executable, out Version version)
     {
-        if (executable is null || !File.Exists(executable) ||
-            !Path.GetFileName(executable).Equals("ChatGPT.exe", StringComparison.OrdinalIgnoreCase)) return;
+        version = new Version();
+        if (!Path.IsPathFullyQualified(executable) ||
+            !Path.GetFileName(executable).Equals("ChatGPT.exe", StringComparison.OrdinalIgnoreCase)) return false;
         var appDirectory = Directory.GetParent(executable);
         var packageDirectory = appDirectory?.Parent;
-        if (packageDirectory is null || !WindowsAppsRoots().Any(root => IsUnder(packageDirectory.FullName, root))) return;
-        if (!TryParsePackageDirectoryName(packageDirectory.Name, out var version)) return;
+        return packageDirectory is not null && appDirectory!.Name.Equals("app", StringComparison.OrdinalIgnoreCase)
+            && WindowsAppsRoots().Any(root => IsUnder(packageDirectory.FullName, root))
+            && TryParsePackageDirectoryName(packageDirectory.Name, out version);
+    }
+
+    private static void AddCandidate(List<(Version Version, string Path)> candidates, string executable)
+    {
+        if (!File.Exists(executable) || !IsPackageExecutable(executable, out var version)) return;
         if (!candidates.Any(candidate => candidate.Path.Equals(executable, StringComparison.OrdinalIgnoreCase)))
             candidates.Add((version, executable));
     }

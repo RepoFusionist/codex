@@ -30,7 +30,49 @@ $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script once as administrator. The desktop itself must remain unelevated.'
 }
+function Remove-DedicatedOutboundGuard {
+    # Use only the four fixed block keys and our private sublayer. Recovery
+    # must work even when the service binary or the user profile was lost.
+    if (!('CodexProxy.GuardRecovery' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace CodexProxy {
+    public static class GuardRecovery {
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmEngineOpen0(IntPtr server, uint auth, IntPtr identity, IntPtr session, out IntPtr handle);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmEngineClose0(IntPtr handle);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionBegin0(IntPtr handle, uint flags);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionCommit0(IntPtr handle);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionAbort0(IntPtr handle);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterDeleteByKey0(IntPtr handle, ref Guid key);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmSubLayerDeleteByKey0(IntPtr handle, ref Guid key);
+        static void Check(uint result, uint allowed) {
+            if (result != 0 && result != allowed) throw new InvalidOperationException("Outbound guard recovery failed: " + result);
+        }
+        public static void Remove() {
+            IntPtr handle;
+            Check(FwpmEngineOpen0(IntPtr.Zero, 10, IntPtr.Zero, IntPtr.Zero, out handle), 0);
+            try {
+                Check(FwpmTransactionBegin0(handle, 0), 0);
+                try {
+                    for (int i = 4; i >= 0; --i) {
+                        Guid key = new Guid("79de148e-52d2-465a-af42-867c0493d4" + i.ToString("x2"));
+                        if (i == 0) Check(FwpmSubLayerDeleteByKey0(handle, ref key), 0x80320007);
+                        else Check(FwpmFilterDeleteByKey0(handle, ref key), 0x80320003);
+                    }
+                    Check(FwpmTransactionCommit0(handle), 0);
+                } catch { FwpmTransactionAbort0(handle); throw; }
+            } finally { FwpmEngineClose0(handle); }
+        }
+    }
+}
+'@
+    }
+    [CodexProxy.GuardRecovery]::Remove()
+}
+
 if ($Action -eq 'Uninstall') {
+    if (Get-Process -Name ChatGPT -ErrorAction SilentlyContinue) { throw 'Close the desktop before removing outbound protection.' }
     if ($service) {
         Stop-Service -Name $serviceName -ErrorAction Stop
         $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped,[TimeSpan]::FromSeconds(30))
@@ -39,6 +81,7 @@ if ($Action -eq 'Uninstall') {
         finally { $ErrorActionPreference = $saved }
         if ($code -ne 0) { throw "Service deletion failed: $code" }
     }
+    Remove-DedicatedOutboundGuard
     [Environment]::SetEnvironmentVariable('CODEX_CLI_PATH',$null,'User')
     [Environment]::SetEnvironmentVariable('CODEX_CLI_PATH',$null,'Process')
     Write-Output 'Service removed. Files and old runtimes are retained. Completely reopen the desktop to use its bundled CLI.'
@@ -116,7 +159,7 @@ if ($Action -eq 'Uninstall') {
     $service = Get-Service -Name $serviceName
     $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(60))
     $ready = Get-Content -LiteralPath (Join-Path $installRoot 'ready.json') -Raw | ConvertFrom-Json
-    if (!$ready.forwarding_ready -or !$ready.firewall_ready -or [int]$ready.relay_port -le 0 -or
+    if (!$ready.outbound_guard -or !$ready.forwarding_ready -or !$ready.firewall_ready -or [int]$ready.relay_port -le 0 -or
         $ready.owner_sid -ne $identity.User.Value) { throw 'Service has not confirmed forwarding and relay firewall readiness.' }
     # Match the user CLI credentials to the service snapshot. Settings are unchanged.
     [Environment]::SetEnvironmentVariable('CODEX_CLI_PATH',$cli,'User')

@@ -225,39 +225,12 @@ extern BOOL g_traffic_logging_enabled;
 extern DNS_CACHE_ENTRY    *g_dns_cache[DNS_CACHE_BUCKETS];
 extern DNS_CACHE_ENTRY_V6 *g_dns_cache_v6[DNS_CACHE_BUCKETS];
 extern SRWLOCK             g_dns_cache_lock;
-extern volatile LONG port_decided_bitmap[2048];  // 8 KB
-extern volatile LONG port_direct_bitmap[2048];  // 8 KB
 extern UINT16 g_local_relay_port;
 extern BOOL g_localhost_via_proxy;  // default disabled for security - most proxy server block localhost for ssrf and also many app might not work if localhost trafic goes to remote server if proxy server is on diffrent machine
 extern LogCallback g_log_callback;
 extern ConnectionCallback g_connection_callback;
 extern char  *g_pidtbl_buf;
 extern DWORD  g_pidtbl_cap;
-
-// ---- per-source-port decision bitmaps: hot-path inline helpers ----
-static __forceinline BOOL port_is_decided(UINT16 p)
-{
-    return (port_decided_bitmap[p >> 5] >> (p & 31)) & 1;
-}
-static __forceinline BOOL port_is_direct(UINT16 p)
-{
-    return (port_direct_bitmap[p >> 5] >> (p & 31)) & 1;
-}
-static __forceinline void port_set_direct(UINT16 p)
-{
-    InterlockedOr(&port_decided_bitmap[p >> 5], (LONG)(1u << (p & 31)));
-    InterlockedOr(&port_direct_bitmap[p >> 5],  (LONG)(1u << (p & 31)));
-}
-static __forceinline void port_set_decided(UINT16 p)  // decided, but NOT direct (proxy/block)
-{
-    InterlockedOr(&port_decided_bitmap[p >> 5], (LONG)(1u << (p & 31)));
-    // leave port_direct_bitmap bit at 0
-}
-static __forceinline void port_clear(UINT16 p)
-{
-    InterlockedAnd(&port_decided_bitmap[p >> 5], (LONG)~(1u << (p & 31)));
-    InterlockedAnd(&port_direct_bitmap[p >> 5],  (LONG)~(1u << (p & 31)));
-}
 
 // ---- pb_util.c ----
 void log_message(const char *msg, ...);
@@ -276,10 +249,13 @@ void base64_encode(const char* input, char* output, size_t output_size);
 
 // ---- pb_process.c ----
 void *pidtbl_reserve(DWORD need);
-DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port);
+DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port, UINT32 dst, UINT16 dp);
 DWORD get_process_id_from_udp_connection(UINT32 src_ip, UINT16 src_port);
-DWORD get_process_id_from_connection_v6(const UINT8 src_ip6[16], UINT16 src_port);
+DWORD get_process_id_from_connection_v6(const UINT8 src_ip6[16], UINT16 src_port, const UINT8 dst[16], UINT16 dp);
 DWORD get_process_id_from_udp_connection_v6(const UINT8 src_ip6[16], UINT16 src_port);
+BOOL pb_identify(DWORD pid, char *name, DWORD name_size, BOOL *deny);
+BOOL pb_protected_image(const char *image);
+BOOL pb_socket_protected(UINT16 port, BOOL udp, BOOL ipv6);
 BOOL get_process_name_from_pid(DWORD pid, char *name, DWORD name_size);
 UINT32 pid_cache_hash(UINT32 src_ip, UINT16 src_port, BOOL is_udp);
 DWORD get_cached_pid(UINT32 src_ip, UINT16 src_port, BOOL is_udp);

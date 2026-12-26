@@ -141,10 +141,8 @@ int main(int argc, char **argv)
         for (int relay_source = 0; relay_source <= 1; ++relay_source)
         for (unsigned p = 0; p < sizeof(ports) / sizeof(ports[0]); ++p) {
             UINT16 destination = ports[p], source = relay_source ? 45555 : 45000;
-            BOOL expected = !loopback && (tcp ? (!impostor &&
-                ((outbound && (destination == 53 || destination == 80 || destination == 443)) ||
-                 destination == 45555 || source == 45555)) :
-                (outbound && destination != 67 && destination != 68 && destination != 546 && destination != 547));
+            BOOL expected = !loopback && (outbound ||
+                (tcp && (destination == 45555 || source == 45555)));
             BOOL actual = filter_fixture(object, v6, tcp, impostor, outbound, loopback, source, destination);
             ++checked;
             if (actual != expected) ++failures;
@@ -347,8 +345,8 @@ int main(int argc, char **argv)
         for (int v6 = 0; v6 <= 1; ++v6) {
             UINT16 p = (UINT16)(45000 + v6), original;
             // Each captured TCP service, including DNS, must restore replies.
-            // Adding DNS must not admit another service or an incorrect tuple.
-            UINT16 services[] = {53, 80, 443, 22};
+            // Arbitrary nonzero ports require the same exact tuple.
+            UINT16 services[] = {53, 80, 443, 22, 8443, 0};
             for (unsigned i = 0; i < sizeof(services)/sizeof(services[0]); ++i) {
                 UINT16 probe = (UINT16)(46000 + v6 * 10 + i);
                 if (v6) add_connection_v6(probe, FALSE, src6, dst6, services[i], 1);
@@ -356,7 +354,7 @@ int main(int argc, char **argv)
                 BOOL accepted = v6
                     ? get_relay_response_v6(TRUE, src6, dst6, g_local_relay_port, probe, &original)
                     : get_relay_response_v4(TRUE, src, dst, g_local_relay_port, probe, &original);
-                CHECK(accepted == (services[i] != 22));
+                CHECK(accepted == (services[i] != 0));
                 if (accepted) CHECK(original == services[i]);
                 CHECK(!(v6 ? get_relay_response_v6(FALSE, src6, dst6, g_local_relay_port, probe, &original)
                            : get_relay_response_v4(FALSE, src, dst, g_local_relay_port, probe, &original)));

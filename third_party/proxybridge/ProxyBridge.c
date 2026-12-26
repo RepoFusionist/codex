@@ -1,5 +1,6 @@
 #include "pb_internal.h"
 #include "ld_safety.h"
+#include "pb_guard.h"
 
 volatile LONG g_relay_ready = 0;
 static volatile LONG g_upstream_ready = 1;
@@ -63,30 +64,74 @@ DNS_CACHE_ENTRY    *g_dns_cache[DNS_CACHE_BUCKETS];
 DNS_CACHE_ENTRY_V6 *g_dns_cache_v6[DNS_CACHE_BUCKETS];
 SRWLOCK             g_dns_cache_lock;
 
-// per src port decision cache.
-//
-// check_process_rule() resolves (src_port) to DIRECT, PROXY, or BLOCK,
-// every subsequent packet from that port gets the cached answer in 5 cycles
-// (one atomic read). this is needed else every outbound data/ack segment from an
-// established connection re runs the full check_process_rule() path:
-//   GetExtendedTcpTable (malloc + kernel roundtrip)
-//   + OpenProcess + QueryFullProcessImageName
-//   + rule list walk
-// On a sustained 300 Mbps download (17 000 packets/sec) that is thousands of
-// kernel calls per second, saturating a single core.
-//
-// Layout: two 2048-LONG bitmaps, 8 KB each.
-//   port_decided_bitmap : bit set = decision is cached for this port
-//   port_direct_bitmap  : bit set = decision was DIRECT (bit clear = PROXY/BLOCK)
-// Together they encode three states per port:
-//   decided=0            -> no cached decision, call check_process_rule
-//   decided=1, direct=1  -> DIRECT, pass packet unchanged
-//   decided=1, direct=0  -> already added to connection (PROXY/BLOCK handled)
-//
-// Thread safety: InterlockedOr/And for writes; plain aligned 32-bit read for
-// reads (x86/x64 aligned read is atomic; we only need visibility, not ordering).
-volatile LONG port_decided_bitmap[2048] = {0};  // 8 KB
-volatile LONG port_direct_bitmap[2048]  = {0};  // 8 KB
+// A second, read-only WinDivert handle records protected bind/connect events
+// independently of the IP Helper tables. A hint can veto DIRECT, never grant it.
+static HANDLE socket_events = INVALID_HANDLE_VALUE;
+static HANDLE socket_thread;
+static SRWLOCK socket_lock = SRWLOCK_INIT;
+static UINT64 protected_endpoint[2][2][65536];
+
+BOOL pb_socket_protected(UINT16 port, BOOL udp, BOOL ipv6)
+{
+    AcquireSRWLockShared(&socket_lock);
+    BOOL found = protected_endpoint[!!ipv6][!!udp][port] != 0;
+    ReleaseSRWLockShared(&socket_lock);
+    return found;
+}
+
+static DWORD WINAPI observe_sockets(LPVOID arg)
+{
+    WINDIVERT_ADDRESS addr;
+    HANDLE events = (HANDLE)arg;
+    while (running && WinDivertRecv(events, NULL, 0, NULL, &addr)) {
+        WINDIVERT_DATA_SOCKET *s = &addr.Socket;
+        if (!s->LocalPort || (s->Protocol != IPPROTO_UDP && s->Protocol != IPPROTO_TCP)) continue;
+        UINT64 *slot = &protected_endpoint[addr.IPv6][s->Protocol == IPPROTO_UDP][s->LocalPort];
+        if (addr.Event == WINDIVERT_EVENT_SOCKET_CLOSE) {
+            AcquireSRWLockExclusive(&socket_lock);
+            if (*slot == s->EndpointId) *slot = 0;
+            ReleaseSRWLockExclusive(&socket_lock);
+            continue;
+        }
+        char name[MAX_PROCESS_NAME];
+        BOOL deny = FALSE;
+        BOOL known = pb_identify(s->ProcessId, name, sizeof(name), &deny);
+        if (deny || (known && pb_protected_image(name))) {
+            AcquireSRWLockExclusive(&socket_lock);
+            *slot = s->EndpointId;
+            ReleaseSRWLockExclusive(&socket_lock);
+        }
+    }
+    guard_revoke();
+    return 0;
+}
+
+// Only the packet worker touches this cache. Never let another connection
+// inherit a DIRECT decision just because its local port was reused.
+typedef struct {
+    BYTE src[16], dst[16];
+    UINT16 dp;
+} DIRECT_TUPLE;
+static DIRECT_TUPLE direct_cache[2][65536];
+
+static BOOL cached_direct(BOOL v6, UINT16 port, const void *src, const void *dst,
+                          UINT16 dp, const WINDIVERT_TCPHDR *tcp)
+{
+    DIRECT_TUPLE *entry = &direct_cache[v6][port];
+    size_t len = v6 ? 16 : 4;
+    BOOL match = !tcp->Syn && dp && entry->dp == dp && !memcmp(src, entry->src, len) &&
+        !memcmp(dst, entry->dst, len) && !pb_socket_protected(port, FALSE, v6);
+    if (tcp->Syn || tcp->Fin || tcp->Rst) entry->dp = 0;
+    return match;
+}
+
+static void remember_direct(BOOL v6, UINT16 port, const void *src, const void *dst, UINT16 dp)
+{
+    DIRECT_TUPLE *entry = &direct_cache[v6][port];
+    memcpy(entry->src, src, v6 ? 16 : 4);
+    memcpy(entry->dst, dst, v6 ? 16 : 4);
+    entry->dp = dp;
+}
 
 UINT16 g_local_relay_port = 0; // Assigned by bind; independent of other WinDivert instances.
 BOOL g_localhost_via_proxy = FALSE;  // default disabled for security - most proxy server block localhost for ssrf and also many app might not work if localhost trafic goes to remote server if proxy server is on diffrent machine
@@ -109,10 +154,9 @@ DWORD WINAPI packet_processor(LPVOID arg)
     {
         if (!WinDivertRecv(windivert_handle, packet, sizeof(packet), &packet_len, &addr))
         {
-            if (GetLastError() == ERROR_INVALID_HANDLE)
-                break;
-            log_message("Failed to receive packet (%lu)", GetLastError());
-            continue;
+            // A dead packet worker must revoke its WFP permit before exiting.
+            guard_revoke();
+            break;
         }
 
         PWINDIVERT_IPV6HDR ipv6_header = NULL;
@@ -123,18 +167,11 @@ DWORD WINAPI packet_processor(LPVOID arg)
         {
             UINT16 source_port = ntohs(udp_header->SrcPort);
             UINT16 destination_port = ntohs(udp_header->DstPort);
-            BOOL local = !addr.Outbound;
-            if (ip_header != NULL) {
-                UINT32 destination = ntohl(ip_header->DstAddr);
-                local = local || (destination >> 24) == 127 || (destination >> 24) >= 224 ||
-                    (destination >> 16) == 0xA9FE;
-            } else if (ipv6_header != NULL) {
-                local = local || is_ipv6_multicast_or_linklocal((const UINT8 *)ipv6_header->DstAddr);
-            } else local = TRUE;
-            if (local || !g_has_active_rules) {
+            if (!addr.Outbound || !g_has_active_rules) {
                 WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                 continue;
             }
+            if (!ip_header && !ipv6_header) continue;
             DWORD pid = 0;
             UINT32 proxy_id = 0;
             RuleAction action;
@@ -146,10 +183,14 @@ DWORD WINAPI packet_processor(LPVOID arg)
                         destination_port, TRUE, &pid, &proxy_id) :
                     check_process_rule_v6((const UINT8 *)ipv6_header->SrcAddr, source_port,
                         (const UINT8 *)ipv6_header->DstAddr, destination_port, TRUE, &pid, &proxy_id);
-                if (pid != 0 || attempt == 3) break;
+                if (pid != 0 || action == RULE_ACTION_BLOCK || attempt == 3) break;
                 Sleep(1);
             }
             if (action == RULE_ACTION_PROXY) {
+                // Do not tunnel local control traffic or release it directly.
+                if ((ip_header && is_broadcast_or_multicast(ip_header->DstAddr)) ||
+                    (ipv6_header && is_ipv6_multicast_or_linklocal((const UINT8 *)ipv6_header->DstAddr)))
+                    continue;
                 pb_forward_udp(packet, packet_len, &addr, proxy_id, pid);
                 continue; // Queue/association errors never release a matched packet directly.
             }
@@ -175,17 +216,11 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 UINT16 dp = ntohs(tcp_header->DstPort);
 
                 if (tcp_header->Syn && !tcp_header->Ack) {
-                    port_clear(sp);
                     prepare_tcp_syn(sp, TRUE, ipv6_header->SrcAddr, ipv6_header->DstAddr, dp, tcp_header->SeqNum);
                 }
-                if (port_is_decided(sp))
-                {
-                    if (tcp_header->Fin || tcp_header->Rst) port_clear(sp);
-                    if (port_is_direct(sp))
-                    {
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
-                        continue;
-                    }
+                if (cached_direct(TRUE, sp, ipv6_header->SrcAddr, ipv6_header->DstAddr, dp, tcp_header)) {
+                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    continue;
                 }
 
                 // relay response: restore original src port and fix up addresses
@@ -236,22 +271,6 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     goto ipv6_send;
                 }
 
-                // A connection established before this filter has no relay state.
-                // Keep it on its original path; redirect only a new TCP handshake.
-                if (!tcp_header->Syn || tcp_header->Ack)
-                {
-                    if (!tcp_header->Fin && !tcp_header->Rst) port_set_direct(sp);
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
-                    continue;
-                }
-
-                // skip multicast/link-local
-                if (is_ipv6_multicast_or_linklocal((const UINT8*)ipv6_header->DstAddr))
-                {
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
-                    continue;
-                }
-
                 if (!g_has_active_rules && g_connection_callback == NULL)
                 {
                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
@@ -262,6 +281,11 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 DWORD pid6 = 0;
                 UINT32 proxy_config_id6 = 0;
                 action6 = check_process_rule_v6((const UINT8*)ipv6_header->SrcAddr, sp, (const UINT8*)ipv6_header->DstAddr, dp, FALSE, &pid6, &proxy_config_id6);
+
+                // Without a relay mapping, an existing protected TCP session
+                // must reconnect. Only a fresh handshake may create state.
+                if (action6 == RULE_ACTION_PROXY && (!tcp_header->Syn || tcp_header->Ack ||
+                    is_ipv6_multicast_or_linklocal((const UINT8*)ipv6_header->DstAddr))) continue;
 
                 // ::1 IPv6 loopback - use  same "Localhost via Proxy" toggle as IPv4 127.
                 if (action6 == RULE_ACTION_PROXY && !g_localhost_via_proxy)
@@ -319,20 +343,19 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
                 if (action6 == RULE_ACTION_DIRECT)
                 {
-                    if (pid6 != 0) port_set_direct(sp);
+                    if (pid6 && !tcp_header->Fin && !tcp_header->Rst)
+                        remember_direct(TRUE, sp, ipv6_header->SrcAddr, ipv6_header->DstAddr, dp);
                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                     continue;
                 }
                 else if (action6 == RULE_ACTION_BLOCK)
                 {
-                    port_set_decided(sp);
                     continue;
                 }
                 else if (action6 == RULE_ACTION_PROXY)
                 {
                     add_connection_v6(sp, FALSE, (const UINT8*)ipv6_header->SrcAddr, (const UINT8*)ipv6_header->DstAddr, dp, proxy_config_id6);
                     remember_tcp_syn(sp, TRUE, tcp_header->SeqNum);
-                    port_set_decided(sp);
                     tcp_header->DstPort = htons(g_local_relay_port);
 
                     static const UINT8 _lb6p[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
@@ -370,41 +393,12 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
         if (addr.Outbound)
         {
-            // per port decision fast-path.
-            // Once check_process_rule() has run for a source port and decided DIRECT,
-            // every subsequent packet from that port takes this branch one bitmap
-            // read 5 cycle + WinDivertSend, with zero kernel calls
-            // FIN/RST clears the cache entry so port can be reused safely
-            // Part of this taken from Cluade to fix windivert packet error
-            {
-                UINT16 sp = ntohs(tcp_header->SrcPort);
-
-                // A fresh SYN starts a new connection that may be reusing an ephemeral
-                // port whose previous owner has closed. Evict any PID cached for this
-                // port so the rule decision is re-derived against the correct current
-                // process instead of a stale one (prevents wrong-app rule matching for
-                // up to PID_CACHE_TTL_MS after a port is recycled).
-                if (tcp_header->Syn && !tcp_header->Ack)
-                {
-                    port_clear(sp);
-                    remove_cached_pid(ip_header->SrcAddr, sp, FALSE);
-                    prepare_tcp_syn(sp, FALSE, &ip_header->SrcAddr, &ip_header->DstAddr,
-                        ntohs(tcp_header->DstPort), tcp_header->SeqNum);
-                }
-
-                if (port_is_decided(sp))
-                {
-                    if (tcp_header->Fin || tcp_header->Rst)
-                        port_clear(sp);
-                    if (port_is_direct(sp))
-                    {
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
-                        continue;
-                    }
-                    // For PROXY/BLOCK decisions the connection was already added on the
-                    // first packet; subsequent packets are handled by is_connection_tracked
-                    // below so just fall through.
-                }
+            UINT16 sp = ntohs(tcp_header->SrcPort), dp = ntohs(tcp_header->DstPort);
+            if (tcp_header->Syn && !tcp_header->Ack)
+                prepare_tcp_syn(sp, FALSE, &ip_header->SrcAddr, &ip_header->DstAddr, dp, tcp_header->SeqNum);
+            if (cached_direct(FALSE, sp, &ip_header->SrcAddr, &ip_header->DstAddr, dp, tcp_header)) {
+                WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                continue;
             }
 
             if (tcp_header->SrcPort == htons(g_local_relay_port))
@@ -462,15 +456,6 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 UINT32 orig_dest_ip = ip_header->DstAddr;
                 UINT16 orig_dest_port = ntohs(tcp_header->DstPort);
 
-                // Preserve sessions that existed before the filter was enabled.
-                // Only a fresh SYN can create a redirected relay connection.
-                if (!tcp_header->Syn || tcp_header->Ack)
-                {
-                    if (!tcp_header->Fin && !tcp_header->Rst) port_set_direct(src_port);
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
-                    continue;
-                }
-
                 // avoid rule pocess and packet process if no rules
                 if (!g_has_active_rules && g_connection_callback == NULL)
                 {
@@ -488,9 +473,8 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 if (action == RULE_ACTION_PROXY && !g_localhost_via_proxy && orig_dest_first_octet == 127)
                     action = RULE_ACTION_DIRECT;
 
-                // Override PROXY to DIRECT for criticl ips
-                if (action == RULE_ACTION_PROXY && is_broadcast_or_multicast(orig_dest_ip))
-                    action = RULE_ACTION_DIRECT;
+                if (action == RULE_ACTION_PROXY && (!tcp_header->Syn || tcp_header->Ack ||
+                    is_broadcast_or_multicast(orig_dest_ip))) continue;
 
                 // only new TCP/SYN inital fist packet
                 if (g_connection_callback != NULL && tcp_header->Syn && !tcp_header->Ack && pid > 0)
@@ -538,16 +522,14 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
                 if (action == RULE_ACTION_DIRECT)
                 {
-                    // Cache this decision so all subsequent packets from this port
-                    // fast-path at the top of the outbound branch (zero kernel calls).
-                    if (pid != 0) port_set_direct(src_port);
+                    if (pid && !tcp_header->Fin && !tcp_header->Rst)
+                        remember_direct(FALSE, src_port, &src_ip, &orig_dest_ip, orig_dest_port);
                     // Unmodified packet no checksum needed
                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                     continue;
                 }
                 else if (action == RULE_ACTION_BLOCK)
                 {
-                    port_set_decided(src_port);  // mark decided (not direct) so we don't re-run rule check
                     // Drop the packet - don't send it anywhere
                     continue;
                 }
@@ -555,11 +537,6 @@ DWORD WINAPI packet_processor(LPVOID arg)
             {
                 add_connection(src_port, FALSE, src_ip, orig_dest_ip, orig_dest_port, proxy_config_id);
                 remember_tcp_syn(src_port, FALSE, tcp_header->SeqNum);
-                // Mark this port as decided (not direct) so subsequent packets from
-                // the same source port skip the rule check.  The is_connection_tracked
-                // branch above handles the actual per-packet redirect.
-                port_set_decided(src_port);
-
                 tcp_header->DstPort = htons(g_local_relay_port);
 
                 // check if this is localhost -> localhost traffic
@@ -656,25 +633,20 @@ DWORD WINAPI cleanup_worker(LPVOID arg)
 
 PROXYBRIDGE_API UINT32 ProxyBridge_GetTcpRelayPort(void)
 {
-    return running && InterlockedCompareExchange(&g_relay_ready, 0, 0) == 1
+    if (!running || !socket_thread || WaitForSingleObject(socket_thread, 0) != WAIT_TIMEOUT ||
+        !packet_thread[0] || WaitForSingleObject(packet_thread[0], 0) != WAIT_TIMEOUT ||
+        !proxy_thread || WaitForSingleObject(proxy_thread, 0) != WAIT_TIMEOUT) return 0;
+    return InterlockedCompareExchange(&g_relay_ready, 0, 0) == 1
         ? (UINT32)g_local_relay_port : 0;
 }
 
 void pb_build_packet_filter(char filter[FILTER_BUFFER_SIZE], UINT16 relay_port)
 {
-    // WFP may reinject an application's first UDP datagram with Impostor set.
-    // Excluding it would send QUIC Initial directly, then proxy later packets of
-    // the same connection. Ownership/rules must apply to both kinds of UDP packet.
-    // Our SOCKS transport is loopback and replies are inbound, so neither matches
-    // the outbound UDP branch. WinDivert also skips its own injection priority.
-    // Keep the existing impostor exclusion on the TCP branch.
+    // Cover all non-loopback TCP/UDP ports, including WFP reinjection.
+    // Only registered programs are proxied. Inbound is limited to the relay.
     snprintf(filter, FILTER_BUFFER_SIZE,
-        "not loopback and ("
-        "(not impostor and tcp and ((outbound and (tcp.DstPort == 443 or tcp.DstPort == 80 or tcp.DstPort == 53)) or "
-        "tcp.DstPort == %d or tcp.SrcPort == %d)) or "
-        "(outbound and udp and udp.DstPort != 67 and udp.DstPort != 68 and "
-        "udp.DstPort != 546 and udp.DstPort != 547))",
-        relay_port, relay_port);
+        "not loopback and ((tcp and (outbound or tcp.DstPort == %d or tcp.SrcPort == %d)) or "
+        "(outbound and udp))", relay_port, relay_port);
 }
 
 PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
@@ -690,6 +662,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     if (g_cleanup_stop == NULL) g_cleanup_stop = CreateEvent(NULL, TRUE, FALSE, NULL);
     if (g_cleanup_stop == NULL) return FALSE;
     ResetEvent(g_cleanup_stop);
+    guard_failed = FALSE;
     InitializeSRWLock(&lock);
     dns_cache_init();
 
@@ -726,11 +699,6 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         return FALSE; // Dedicated host exits; no packet handle has been opened.
     }
 
-    // DHCP is deliberately excluded at the filter level so those packets never enter
-    // ProxyBridge at all. DHCP is link-local broadcast (0.0.0.0 -> 255.255.255.255) and
-    // #161  DHCPv4: client 68 / server 67     DHCPv6: client 546 / server 547
-    // Match TCP web/DNS ports and outbound UDP, then apply the registered process
-    // and owner rules. System DNS service and other applications remain unmatched.
     pb_build_packet_filter(filter, g_local_relay_port);
 
     // Loopback stays outside interception, including the authenticated kernel endpoint.
@@ -804,6 +772,14 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         }
     }
 
+    socket_events = WinDivertOpen("true", WINDIVERT_LAYER_SOCKET, priority,
+        WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
+    if (socket_events != INVALID_HANDLE_VALUE)
+        socket_thread = CreateThread(NULL, 0, observe_sockets, socket_events, 0, NULL);
+    if (!socket_thread) {
+        ProxyBridge_Stop();
+        return FALSE;
+    }
     update_has_active_rules();
 
     log_message("ProxyBridge started");
@@ -840,6 +816,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
     if (!running)
         return FALSE;
 
+    guard_revoke();
     running = FALSE;
     SetEvent(g_cleanup_stop); // Wake the 30-second maintenance wait immediately.
 
@@ -848,6 +825,17 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
         WinDivertShutdown(windivert_handle, WINDIVERT_SHUTDOWN_BOTH);
         WinDivertClose(windivert_handle);
         windivert_handle = INVALID_HANDLE_VALUE;
+    }
+
+    if (socket_events != INVALID_HANDLE_VALUE) {
+        WinDivertShutdown(socket_events, WINDIVERT_SHUTDOWN_BOTH);
+        WinDivertClose(socket_events);
+        socket_events = INVALID_HANDLE_VALUE;
+    }
+    if (socket_thread) {
+        if (WaitForSingleObject(socket_thread, 1000) != WAIT_OBJECT_0) return FALSE;
+        CloseHandle(socket_thread);
+        socket_thread = NULL;
     }
 
     // process alll packets before we stop, make sure packets are not dropped
@@ -915,8 +903,8 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
 
     // Reset per-port decision cache so stale entries don't carry over
     // if ProxyBridge is stopped and restarted with different rules.
-    memset((void*)port_decided_bitmap, 0, sizeof(port_decided_bitmap));
-    memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
+    memset(direct_cache, 0, sizeof(direct_cache));
+    memset(protected_endpoint, 0, sizeof(protected_endpoint));
 
     log_message("ProxyBridge stopped");
 

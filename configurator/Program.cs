@@ -55,6 +55,7 @@ internal static class Program
 
         var mode = RuntimeModeInstaller.CurrentMode();
         RuntimeModeInstaller.Preflight(mode);
+        desktop = DesktopLocator.ResolveForInstall(desktop);
         var runtime = mode == RuntimeModeInstaller.Service ? "" : await RuntimeInstaller.InstallAsync(new Progress<string>(_ => { }));
         if (runtime.Length != 0) RuntimeInstaller.RegisterDesktop(runtime, desktop);
         var saved = RuntimeModeInstaller.Snapshot();

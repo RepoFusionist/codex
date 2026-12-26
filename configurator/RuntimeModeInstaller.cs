@@ -36,6 +36,15 @@ internal static class RuntimeModeInstaller
     internal static async Task ApplyAsync(string mode, string desktop, string runtime)
     {
         Normalize(mode);
+        // Includes --upgrade-runtime. Generate once before copying the protected
+        // service profile, inside the caller's configuration rollback scope.
+        var settings = ReadObject("settings.json");
+        if (settings["enabled"]?.GetValue<bool>() != true)
+            throw new InvalidOperationException("请先启用专用代理。");
+        if (settings["proxy_password"] is not JsonValue key || !key.TryGetValue<string>(out var password)
+            || password is not { Length: 64 } || !password.All(Uri.IsHexDigit))
+            settings["proxy_password"] = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        PrivateStore.Write("settings.json", settings);
         if (mode == Service || Query() is not null || ManagedRuntime.HasServiceGenerations())
         {
             AssertDesktopClosed();
@@ -64,7 +73,7 @@ internal static class RuntimeModeInstaller
     internal static async Task DisableAsync()
     {
         using var update = ManagedRuntime.AcquireUpdate();
-        if (Query() is not null)
+        if (Query() is not null || ManagedRuntime.HasServiceGenerations())
         {
             AssertDesktopClosed();
             await ElevateAsync("disable", "", "");
@@ -137,7 +146,9 @@ internal static class RuntimeModeInstaller
         try { before = Query(); if (before is not null) ValidateOwned(before); } catch { return 12; }
         var oldUser = Environment.GetEnvironmentVariable("CODEX_CLI_PATH", EnvironmentVariableTarget.User);
         var oldProcess = Environment.GetEnvironmentVariable("CODEX_CLI_PATH", EnvironmentVariableTarget.Process);
+        using var guard = new OutboundGuard();
         var snapshots = Snapshot();
+        var guardChanged = false;
         var changed = false;
         var created = false;
         string? preparedRuntime = null;
@@ -177,8 +188,9 @@ internal static class RuntimeModeInstaller
                 var binary = "\"" + Path.Combine(runtime, "codex-proxy-service.exe") + "\"";
                 if (before is null) { Create(binary); created = true; changed = true; }
                 else Configure(binary, 2);
+                guardChanged = true;
                 Start();
-                await WaitReadyAsync(runtime);
+                await WaitReadyAsync(runtime, args[3]);
                 Commit(runtime, mode, args[3]);
                 Sc("failure", ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000");
                 Sc("failureflag", ServiceName, "1");
@@ -187,6 +199,8 @@ internal static class RuntimeModeInstaller
             {
                 if (mode == Desktop) Commit(runtime, mode, args[3]);
                 else { SetEnabled(false); RuntimeInstaller.ClearCliOverride(); }
+                guard.Remove();
+                guardChanged = true;
                 // Delete last: no fallible commit follows removal.
                 if (before is not null)
                 {
@@ -210,10 +224,14 @@ internal static class RuntimeModeInstaller
                     () => SetCli(oldUser, oldProcess),
                     () =>
                     {
-                        if (created) { Stop(); Sc("delete", ServiceName); }
-                        else if (changed && before is not null)
+                        if (changed) Stop();
+                        if (created) Sc("delete", ServiceName);
+                    },
+                    () => { if (guardChanged) guard.Restore(); },
+                    () =>
+                    {
+                        if (changed && before is not null)
                         {
-                            Stop();
                             // Deletion may have succeeded before a later wait failed.
                             if (Query() is null) Create(before.Binary);
                             Configure(before.Binary, before.Start);
@@ -271,7 +289,7 @@ internal static class RuntimeModeInstaller
     {
         JsonObject settings;
         try { settings = ReadObject("settings.json"); }
-        catch (Exception error) when (!enabled && error is (JsonException or InvalidOperationException or FormatException))
+        catch (Exception error) when (!enabled && error is (JsonException or InvalidOperationException or FormatException or KeyNotFoundException or ArgumentNullException))
         {
             // A damaged settings file must not prevent restoring the official
             // CLI. Preserve the exact original before writing disabled settings.
@@ -284,7 +302,7 @@ internal static class RuntimeModeInstaller
         settings["enabled"] = enabled;
         if (nodeMode is not null) settings["mode"] = nodeMode;
         settings["updated_at"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); settings["last_error"] = null;
-        PrivateStore.Write("settings.json", settings, false); // Preserve port, password and DNS options.
+        PrivateStore.Write("settings.json", settings); // Preserve port, password and DNS options.
     }
 
     private static void Commit(string runtime, string mode, string desktop)
@@ -348,7 +366,14 @@ internal static class RuntimeModeInstaller
         }
     }
 
-    private static async Task WaitReadyAsync(string runtime)
+    private static void VerifyReadyDesktop(JsonElement ready, string desktop)
+    {
+        if (!ready.TryGetProperty("desktop_executable", out var path) || path.ValueKind != JsonValueKind.String ||
+            !string.Equals(path.GetString(), desktop, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Service desktop does not match the selected package");
+    }
+
+    private static async Task WaitReadyAsync(string runtime, string desktop)
     {
         for (var i = 0; i < 240; i++)
         {
@@ -357,9 +382,13 @@ internal static class RuntimeModeInstaller
             if (service?.State == 4 && File.Exists(path))
             {
                 using var ready = JsonDocument.Parse(File.ReadAllBytes(path)); var r = ready.RootElement;
-                if (r.GetProperty("forwarding_ready").GetBoolean() && r.GetProperty("firewall_ready").GetBoolean() &&
+                if (r.GetProperty("outbound_guard").GetBoolean() && r.GetProperty("forwarding_ready").GetBoolean() && r.GetProperty("firewall_ready").GetBoolean() &&
                     r.GetProperty("owner_sid").GetString() == Sid && r.GetProperty("service_pid").GetUInt32() == service.Pid &&
-                    r.GetProperty("relay_port").GetInt32() > 0 && string.Equals(r.GetProperty("cli_executable").GetString(), Path.Combine(runtime, "codex.exe"), StringComparison.OrdinalIgnoreCase)) return;
+                    r.GetProperty("relay_port").GetInt32() > 0 && string.Equals(r.GetProperty("cli_executable").GetString(), Path.Combine(runtime, "codex.exe"), StringComparison.OrdinalIgnoreCase))
+                {
+                    VerifyReadyDesktop(r, desktop);
+                    return;
+                }
             }
             if (service?.State == 1) throw new IOException("Service stopped before readiness");
             await Task.Delay(250);

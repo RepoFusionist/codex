@@ -49,6 +49,12 @@ pub(crate) async fn connect(
 ) -> Result<(ConnectionInner, Response), WebSocketError> {
     let disable_nagle = tcp_nodelay == TcpNodelay::Enabled;
     let proxy_url = match proxy_route {
+        OutboundProxyRoute::Blocked => {
+            return Err(WebSocketError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "dedicated proxy is unavailable",
+            )));
+        }
         OutboundProxyRoute::TransportDefault => {
             // The workspace enables tokio-tungstenite's `proxy` feature, so its default dialer
             // resolves HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY before opening the socket.

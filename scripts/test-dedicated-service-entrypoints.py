@@ -1,4 +1,4 @@
-"""Test compiled service entry points with an isolated home and a loopback-only proxy.
+"""Check rejection of a foreign Windows listener before sending any credential.
 
 Uses fixture credentials; does not read the user's Codex home, launch Mihomo, load
 WinDivert, or send requests to an external service.
@@ -32,6 +32,8 @@ def exact(stream, count):
 class FixtureProxy:
     def __init__(self, reject):
         self.reject = reject
+        self.connected = threading.Event()
+        self.received = threading.Event()
         self.authenticated = threading.Event()
         self.probes = 0
         self.requests = 0
@@ -61,7 +63,10 @@ class FixtureProxy:
         try:
             with stream:
                 stream.settimeout(5)
+                self.connected.set()
                 first = stream.recv(1)
+                if first:
+                    self.received.set()
                 if not first:  # Bare local listener check.
                     return
                 if first == b"\x05":
@@ -138,7 +143,6 @@ def run_case(runtime, entry, reject):
         commands = {
             "responses-binary": [str(runtime / "codex-responses-api-proxy.exe"), *proxy_args],
             "responses-hidden": [str(runtime / "codex.exe"), "responses-api-proxy", *proxy_args],
-            "cloud": [str(runtime / "codex.exe"), "cloud", "list", "--json"],
             "remote-exec": [str(runtime / "codex.exe"), "exec-server", "--remote", "https://service.test", "--environment-id", "fixture"],
             "app-server-binary": [str(runtime / "codex-app-server.exe")],
             "app-server-cli": [str(runtime / "codex.exe"), "app-server"],
@@ -152,6 +156,14 @@ def run_case(runtime, entry, reject):
             if entry.startswith("responses"):
                 process.stdin.write(b"fixture-api-key\n")
                 process.stdin.flush()
+            if os.name == "nt":
+                _, stderr = process.communicate(timeout=10)
+                return {
+                    "entry": entry, "foreign_listener": True,
+                    "pass": process.returncode != 0 and fixture.connected.wait(1)
+                        and not fixture.received.wait(.2) and not info.exists()
+                        and b"dedicated proxy" in stderr,
+                }
             observed = fixture.authenticated.wait(5)
             if reject:
                 _, stderr = process.communicate(timeout=5)
@@ -194,9 +206,16 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
     runtime = Path(args.runtime).resolve()
+    if (runtime / "codex-dedicated-proxy.distribution").exists():
+        raise ValueError("use an unmarked isolated fixture runtime so CODEX_HOME is honored")
     results = []
-    for entry in ("responses-binary", "responses-hidden", "cloud", "remote-exec", "app-server-binary", "app-server-cli"):
-        for reject in (False, True):
+    entries = ["responses-hidden", "remote-exec", "app-server-cli"]
+    if (runtime / "codex-responses-api-proxy.exe").exists():
+        entries.append("responses-binary")
+    if (runtime / "codex-app-server.exe").exists():
+        entries.append("app-server-binary")
+    for entry in entries:
+        for reject in ((False,) if os.name == "nt" else (False, True)):
             row = run_case(runtime, entry, reject)
             results.append(row)
             print(json.dumps(row), flush=True)

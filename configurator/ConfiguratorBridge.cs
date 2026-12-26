@@ -69,6 +69,8 @@ internal sealed class ConfiguratorBridge
         {
             var ui = ReadUi();
             var settings = ui["settings"] as JsonObject ?? new JsonObject();
+            if (settings["desktopPath"] is JsonValue savedPath && savedPath.TryGetValue<string>(out var desktop))
+                settings["desktopPath"] = DesktopLocator.ResolveForInstall(desktop);
             var profiles = ui["profiles"] as JsonArray ?? new JsonArray();
             using var active = PrivateStore.Read("settings.json");
             var enabled = active?.RootElement.TryGetProperty("enabled", out var flag) == true && flag.ValueKind == JsonValueKind.True;

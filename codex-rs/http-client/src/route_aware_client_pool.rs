@@ -244,8 +244,8 @@ impl RouteAwareClientPool {
     #[cfg(unix)]
     pub fn for_unix_socket(factory: HttpClientFactory, path: std::path::PathBuf) -> Self {
         let mut pool =
-            Self::new_without_redirects_or_request_logging(factory, ClientRouteClass::Other)
-                .with_direct_proxy();
+            Self::new_without_redirects_or_request_logging(factory, ClientRouteClass::Other);
+        pool.direct_proxy = true;
         pool.client_builder.unix_socket = Some(path);
         pool
     }
@@ -393,7 +393,7 @@ impl RouteAwareClientPool {
 
     /// Uses direct routing without changing destination policy or TLS configuration.
     pub fn with_direct_proxy(mut self) -> Self {
-        self.direct_proxy = true;
+        self.direct_proxy = !self.http_client_factory.has_dedicated_proxy();
         self
     }
 

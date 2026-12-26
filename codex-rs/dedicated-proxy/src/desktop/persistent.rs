@@ -20,10 +20,10 @@ struct Config { schema: u32, owner_sid: String }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ready {
-    schema: u32, forwarding_ready: bool, firewall_ready: bool, relay_port: u16,
+    schema: u32, forwarding_ready: bool, firewall_ready: bool, outbound_guard: bool, relay_port: u16,
     service_pid: u32, service_started: u64,
     kernel_pid: u32, kernel_started: u64, owner_sid: String, proxy_port: u16,
-    cli_executable: PathBuf,
+    cli_executable: PathBuf, desktop_executable: PathBuf,
 }
 fn root() -> Result<PathBuf> {
     let directory = std::env::current_exe()?.parent().context("missing service directory")?.to_path_buf();
@@ -40,6 +40,7 @@ pub(crate) fn prepare(home: &Path) -> Result<()> {
     }
     let mut settings = storage::settings(home)?;
     if !settings.enabled { bail!("dedicated proxy must be configured before service installation"); }
+    storage::effective_proxy_password(&settings)?;
     let node = match settings.mode {
         storage::Mode::Vps => storage::vps_profile(home)?.node()?,
         storage::Mode::Node => storage::node_profile(home)?,
@@ -59,7 +60,7 @@ pub(crate) fn prepare(home: &Path) -> Result<()> {
     plain.fill(0);
     std::fs::write(directory.join("node-profile.json"), encrypted?)?;
     // This directory is not readable by ordinary users (unlike ready.json).
-    std::fs::write(directory.join("settings.json"), serde_json::to_vec(&settings)?)?;
+    std::fs::write(directory.join("settings.json"), storage::protect_machine(&serde_json::to_vec(&settings)?)?)?;
     std::fs::write(config_path()?, serde_json::to_vec(&Config { schema: 1, owner_sid: current_sid()? })?)?;
     Ok(())
 }
@@ -105,35 +106,38 @@ async fn serve() -> Result<()> {
     // The filter matches future processes; it is installed before kernel startup
     // and before SCM publishes RUNNING. No desktop/backend ancestry is required.
     let forwarding = super::start_forwarding(storage::effective_proxy_port(&settings),
-        &storage::effective_proxy_password(&settings), &config.owner_sid, false)?;
+        storage::effective_proxy_password(&settings)?, &config.owner_sid, false)?;
     let relay_port = forwarding.tcp_relay_port()?;
     // Reflected SYNs are inbound traffic. A listening socket alone does not
     // establish readiness when Windows Firewall defaults to blocking inbound.
     // This guard installs/verifies the current port, and removes only its rule.
     let _firewall = super::relay_firewall::RelayFirewall::install(relay_port)?;
-    let mut ready = Ready { schema: 1, forwarding_ready: false, firewall_ready: true, relay_port,
+    let mut ready = Ready { schema: 1, forwarding_ready: false, firewall_ready: true, outbound_guard: false, relay_port,
         service_pid: std::process::id(), service_started: started(std::process::id())?,
         kernel_pid: 0, kernel_started: 0, owner_sid: config.owner_sid,
-        proxy_port: storage::effective_proxy_port(&settings), cli_executable: assets.join("codex.exe") };
+        proxy_port: storage::effective_proxy_port(&settings), cli_executable: assets.join("codex.exe"), desktop_executable: forwarding.desktop_executable.clone() };
     publish(&ready)?;
     let runtime = crate::start_if_enabled(&home).await?.context("service proxy disabled")?;
-    crate::authenticate_service_endpoint(ready.proxy_port, &storage::effective_proxy_password(&settings)).await?;
-    forwarding.ready();
     let (pid, _, _) = runtime.local_process()?;
     super::identity_acl::allow_identity_queries(pid, &ready.owner_sid)?;
     let kernel = crate::windows::ParentProcess::open(pid)?;
+    forwarding.arm_service_guard(&ready.cli_executable, &ready.owner_sid)?;
+    forwarding.ready();
+    ready.outbound_guard = true;
     ready.kernel_pid = pid; ready.kernel_started = started(pid)?; ready.forwarding_ready = true;
     publish(&ready)?;
     report(SERVICE_RUNNING, 0);
-    while !STOP.load(Ordering::SeqCst) && kernel.running()? {
+    while !STOP.load(Ordering::SeqCst) && kernel.running()? && forwarding.tcp_relay_port().is_ok() {
         // The multi-source desktop package scan already ran when
         // start_forwarding installed the service rules. Keep the service
         // alive without rescanning while it owns the kernel.
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    drop(forwarding); // Revoke dynamic permits before tearing down the local kernel.
+    ready.outbound_guard = false;
     ready.forwarding_ready = false;
     let _ = publish(&ready);
-    if !STOP.load(Ordering::SeqCst) { bail!("service kernel exited"); }
+    if !STOP.load(Ordering::SeqCst) { bail!("service kernel or forwarding worker exited"); }
     Ok(())
 }
 unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
@@ -195,10 +199,10 @@ fn service_state() -> Result<Option<SERVICE_STATUS_PROCESS>> {
     unsafe { CloseServiceHandle(service); }
     result.map(Some)
 }
-pub(crate) async fn ready_for_desktop(port: u16) -> Result<bool> {
+pub(crate) async fn ready_for_desktop(port: u16) -> Result<Option<u32>> {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-    let Some(state) = service_state()? else { return Ok(false); };
+    let Some(state) = service_state()? else { return Ok(None); };
     if state.dwCurrentState == SERVICE_START_PENDING && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(200)).await;
         continue;
@@ -208,18 +212,19 @@ pub(crate) async fn ready_for_desktop(port: u16) -> Result<bool> {
     }
     let (assets, config) = distribution()?;
     let ready: Ready = read_json(&root()?.join("ready.json"))?;
-    if ready.schema != 1 || !ready.forwarding_ready || !ready.firewall_ready || ready.relay_port == 0 ||
+    if ready.schema != 1 || !ready.forwarding_ready || !ready.firewall_ready || !ready.outbound_guard || ready.relay_port == 0 ||
         ready.service_pid != state.dwProcessId ||
         ready.proxy_port != port || ready.owner_sid != current_sid()? ||
         started(ready.service_pid)? != ready.service_started ||
         !same_path(&image(ready.service_pid)?, &assets.join("codex-proxy-service.exe")) ||
-        !same_path(&ready.cli_executable, &std::env::current_exe()?) ||
+        !same_path(&ready.cli_executable, &assets.join("codex.exe")) ||
+        !same_path(&ready.desktop_executable, &config.desktop_executable) ||
         !same_path(&image(ready.kernel_pid)?, &assets.join("codex-mihomo.exe")) ||
         started(ready.kernel_pid)? != ready.kernel_started ||
         process_parents()?.get(&ready.kernel_pid) != Some(&ready.service_pid) {
         bail!("persistent service identity or readiness mismatch");
     }
     super::verify(&config.desktop_executable, &config.desktop_sha256)?;
-    return Ok(true);
+    return Ok(Some(ready.kernel_pid));
     }
 }

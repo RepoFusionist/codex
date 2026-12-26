@@ -1185,17 +1185,24 @@ async fn dispatch_cli(
             "daemon package updates are disabled for the dedicated-proxy distribution; replace the complete custom package"
         );
     }
-    let needs_dedicated_proxy = matches!(
-        &subcommand,
-        None | Some(Subcommand::Agents(_))
-            | Some(Subcommand::Exec(_))
-            | Some(Subcommand::Review(_))
-            | Some(Subcommand::Login(_))
-            | Some(Subcommand::Logout(_))
-            | Some(Subcommand::Resume(_))
-            | Some(Subcommand::Fork(_))
-    ) || matches!(&subcommand, Some(Subcommand::AppServer(server))
-        if server.subcommand.is_none() && !server.startup_config.print_startup_config);
+    // Every ordinary entry point in the marked distribution must acquire its
+    // lease before config, auth, MCP discovery or cloud bootstrap. Keep the
+    // internal proxy commands available to repair a disabled installation.
+    let needs_dedicated_proxy = uses_official_config
+        || matches!(
+            &subcommand,
+            None | Some(Subcommand::Agents(_))
+                | Some(Subcommand::Exec(_))
+                | Some(Subcommand::Review(_))
+                | Some(Subcommand::ExecServer(_))
+                | Some(Subcommand::Mcp(_))
+                | Some(Subcommand::Login(_))
+                | Some(Subcommand::Logout(_))
+                | Some(Subcommand::Resume(_))
+                | Some(Subcommand::Fork(_))
+        )
+        || matches!(&subcommand, Some(Subcommand::AppServer(server))
+            if server.subcommand.is_none() && !server.startup_config.print_startup_config);
     let _proxy_runtime = if needs_dedicated_proxy {
         match codex_dedicated_proxy::start_service_if_enabled(&find_codex_home()?).await {
             Ok(runtime) => runtime,

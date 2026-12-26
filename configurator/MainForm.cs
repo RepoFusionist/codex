@@ -63,7 +63,7 @@ internal sealed class MainForm : Form
         installationMode.SelectedIndex = RuntimeModeInstaller.CurrentMode() == RuntimeModeInstaller.Service ? 0 : 1;
         var modePanel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
         modePanel.Controls.Add(installationMode, 0, 0);
-        modePanel.Controls.Add(new Label { AutoSize = true, Text = "切换服务前请先退出桌面；不安装服务时启动需要管理员授权。" }, 0, 1);
+        modePanel.Controls.Add(new Label { AutoSize = true, Text = "服务停止后仍阻止外连，停用代理可解除。无服务模式需授权且无持续保护。" }, 0, 1);
         root.Controls.Add(modePanel, 0, 3);
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 8, 0, 0), WrapContents = false };
         var save = Button("保存并一键配置", async () => await ApplyAsync(), 172);

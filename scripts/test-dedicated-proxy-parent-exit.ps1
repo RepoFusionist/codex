@@ -14,12 +14,22 @@ $fixture = @{
         'reality-opts'=@{'public-key'='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; 'short-id'=''}
     }
 }
-$fixture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $state 'subscription.json')
-@{enabled=$true; mode='subscription'; updated_at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); last_error=$null} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $state 'settings.json')
+$fixture | ConvertTo-Json -Depth 5 | Set-Content -Encoding Ascii -LiteralPath (Join-Path $state 'subscription-cache.json')
+@{url='https://example.invalid/subscription'} | ConvertTo-Json | Set-Content -Encoding Ascii -LiteralPath (Join-Path $state 'subscription.json')
+# Use the isolated legacy fixture only. Never open the actual user's profile.
+$key = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($key) } finally { $rng.Dispose() }
+$reservation = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$reservation.Start()
+try { $port = $reservation.LocalEndpoint.Port } finally { $reservation.Stop() }
+@{enabled=$true; mode='subscription'; updated_at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); last_error=$null
+    proxy_port=$port; proxy_password=[BitConverter]::ToString($key).Replace('-','')
+} | ConvertTo-Json | Set-Content -Encoding Ascii -LiteralPath (Join-Path $state 'settings.json')
 $start = [Diagnostics.ProcessStartInfo]::new($AdminPath, 'hold')
 $start.UseShellExecute=$false; $start.CreateNoWindow=$true
 $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true
-$start.Environment['CODEX_HOME']=$testHome
+$start.EnvironmentVariables['CODEX_HOME']=$testHome
 $parent = [Diagnostics.Process]::Start($start)
 try {
     $line=$parent.StandardOutput.ReadLineAsync()

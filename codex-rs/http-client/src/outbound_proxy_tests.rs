@@ -43,10 +43,22 @@ async fn dedicated_service_route_precedes_system_and_environment_and_excludes_lo
         }
         let debug = format!("{factory:?}");
         assert!(!debug.contains("PRIVATE_RUNTIME_PASSWORD"));
-        let tool = factory.without_dedicated_proxy();
-        assert!(!tool.has_dedicated_proxy());
-        assert!(
-            tool.allows_system_proxy_fallback() == (policy == OutboundProxyPolicy::ReqwestDefault)
+        let unavailable = factory.with_unavailable_dedicated_proxy();
+        assert!(!unavailable.allows_system_proxy_fallback());
+        assert_eq!(
+            unavailable.resolve_proxy_route("https://example.invalid/"),
+            OutboundProxyRoute::Blocked
+        );
+        assert_eq!(
+            unavailable.resolve_proxy_route_async("wss://example.invalid/".into()).await.unwrap(),
+            OutboundProxyRoute::Blocked
+        );
+        assert!(configure_builder_for_resolved_route(
+            reqwest::Client::builder(), ClientRouteClass::Api, &OutboundProxyRoute::Blocked
+        ).is_err());
+        assert_eq!(
+            unavailable.resolve_proxy_route("http://127.0.0.1/"),
+            OutboundProxyRoute::Direct
         );
     }
 }
@@ -87,8 +99,33 @@ async fn dedicated_http_request_uses_authenticated_proxy_and_failure_does_not_by
             .to_ascii_lowercase()
             .contains("proxy-authorization: basic ")
     );
-    // The proxy has exited. The origin is unreachable, and must never be tried directly.
+    // Exercise the pooled client after the proxy exits. The next test checks origin attempts.
     assert!(client.get("http://example.invalid/").send().await.is_err());
+}
+
+#[tokio::test]
+async fn dedicated_proxy_outage_never_connects_to_reachable_origin() {
+    // A refused proxy and a reachable local origin distinguish a route failure
+    // from a direct attempt. Override DNS only for this one reqwest client.
+    let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let addr = origin.local_addr().unwrap();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault)
+        .with_system_proxy_fallback()
+        .with_dedicated_proxy(format!("http://{}", proxy.local_addr().unwrap()));
+    let url = format!("http://origin.invalid:{}/", addr.port());
+    let route = factory.resolve_proxy_route_async(url.clone()).await.unwrap();
+    let client = configure_builder_for_resolved_route(
+        reqwest::Client::builder()
+            .resolve("origin.invalid", addr)
+            .timeout(std::time::Duration::from_secs(2)),
+        ClientRouteClass::Api,
+        &route,
+    ).unwrap().build().unwrap();
+    drop(proxy);
+    assert!(client.get(url).send().await.is_err());
+    assert_eq!(origin.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
 
 fn spawn_proxy_listener() -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {

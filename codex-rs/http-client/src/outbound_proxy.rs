@@ -133,6 +133,8 @@ pub fn macos_system_proxy_configuration(request_url: &str) -> MacosSystemProxyCo
 /// hostnames.
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub enum OutboundProxyRoute {
+    /// The dedicated distribution has no authenticated runtime lease.
+    Blocked,
     /// Preserve the underlying transport's existing proxy behavior.
     TransportDefault,
     /// Connect directly and bypass transport-level proxy discovery.
@@ -147,6 +149,7 @@ pub enum OutboundProxyRoute {
 impl fmt::Debug for OutboundProxyRoute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Blocked => f.write_str("Blocked"),
             Self::TransportDefault => f.write_str("TransportDefault"),
             Self::Direct => f.write_str("Direct"),
             Self::Proxy { .. } => f
@@ -158,6 +161,12 @@ impl fmt::Debug for OutboundProxyRoute {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum DedicatedProxy {
+    Unavailable,
+    Ready(String),
+}
+
 /// Builds route-specific HTTP clients using one resolved outbound proxy policy.
 ///
 /// Construct this once from the effective application configuration and carry it with the
@@ -166,7 +175,7 @@ impl fmt::Debug for OutboundProxyRoute {
 #[derive(Clone)]
 pub struct HttpClientFactory {
     outbound_proxy_policy: OutboundProxyPolicy,
-    dedicated_proxy: Option<String>,
+    dedicated_proxy: Option<DedicatedProxy>,
     system_proxy_fallback: bool,
     protect_sensitive_headers: bool,
     chatgpt_cookie_store: Option<Arc<ChatGptCookieStore>>,
@@ -221,16 +230,15 @@ impl HttpClientFactory {
         }
     }
 
-    /// Pins service-owned traffic to a private local proxy. Tools must remove this override.
-    /// The URL is never included in diagnostics and must contain runtime-only credentials.
+    /// Pins non-loopback traffic to the private proxy, including delegated clients.
     pub fn with_dedicated_proxy(mut self, url: String) -> Self {
-        self.dedicated_proxy = Some(url);
+        self.dedicated_proxy = Some(DedicatedProxy::Ready(url));
         self
     }
 
-    /// Preserves the original environment/system routing for delegated tool traffic.
-    pub fn without_dedicated_proxy(mut self) -> Self {
-        self.dedicated_proxy = None;
+    /// Deny external requests before startup and after loss of the lease.
+    pub fn with_unavailable_dedicated_proxy(mut self) -> Self {
+        self.dedicated_proxy = Some(DedicatedProxy::Unavailable);
         self
     }
 
@@ -255,11 +263,13 @@ impl HttpClientFactory {
             .unwrap_or(false);
         Some(if loopback {
             OutboundProxyRoute::Direct
-        } else {
+        } else if let DedicatedProxy::Ready(url) = proxy {
             OutboundProxyRoute::Proxy {
-                url: proxy.clone(),
+                url: url.clone(),
                 no_proxy: None,
             }
+        } else {
+            OutboundProxyRoute::Blocked
         })
     }
 
@@ -544,6 +554,9 @@ pub(crate) fn configure_builder_for_resolved_route(
     route: &OutboundProxyRoute,
 ) -> Result<reqwest::ClientBuilder, BuildRouteAwareHttpClientError> {
     match route {
+        OutboundProxyRoute::Blocked => {
+            Err(BuildRouteAwareHttpClientError::InvalidProxyConfig { route_class })
+        }
         OutboundProxyRoute::TransportDefault => Ok(builder),
         OutboundProxyRoute::Direct => Ok(builder.no_proxy()),
         OutboundProxyRoute::Proxy { url, no_proxy } => {

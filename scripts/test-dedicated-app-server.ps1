@@ -3,6 +3,9 @@ $ErrorActionPreference = 'Stop'
 $workspaceRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (!$CodexPath) { $CodexPath = Join-Path $workspaceRoot 'release\CodexDedicated\codex.exe' }
 $CodexPath = (Resolve-Path -LiteralPath $CodexPath).Path
+if (Test-Path -LiteralPath (Join-Path (Split-Path $CodexPath -Parent) 'codex-dedicated-proxy.distribution')) {
+    throw 'Use an unmarked isolated smoke runtime so CODEX_HOME is honored.'
+}
 $testHome = Join-Path $workspaceRoot ('runtime\app-server-smoke-' + [Guid]::NewGuid().ToString('N'))
 $state = Join-Path $testHome 'dedicated-proxy'
 New-Item -ItemType Directory -Path $state -Force | Out-Null
@@ -13,14 +16,24 @@ New-Item -ItemType Directory -Path $state -Force | Out-Null
         uuid='00000000-0000-0000-0000-000000000001'; tls=$true; servername='example.invalid'
         'reality-opts'=@{'public-key'='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; 'short-id'=''}
     }
-} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $state 'subscription.json')
-@{enabled=$true; mode='subscription'; updated_at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); last_error=$null} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $state 'settings.json')
+} | ConvertTo-Json -Depth 5 | Set-Content -Encoding Ascii -LiteralPath (Join-Path $state 'subscription-cache.json')
+@{url='https://example.invalid/subscription'} | ConvertTo-Json | Set-Content -Encoding Ascii -LiteralPath (Join-Path $state 'subscription.json')
+# Use the isolated legacy fixture only. Never open the actual user's profile.
+$key = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($key) } finally { $rng.Dispose() }
+$reservation = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$reservation.Start()
+try { $port = $reservation.LocalEndpoint.Port } finally { $reservation.Stop() }
+@{enabled=$true; mode='subscription'; updated_at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); last_error=$null
+    proxy_port=$port; proxy_password=[BitConverter]::ToString($key).Replace('-','')
+} | ConvertTo-Json | Set-Content -Encoding Ascii -LiteralPath (Join-Path $state 'settings.json')
 $start = [Diagnostics.ProcessStartInfo]::new($CodexPath, 'app-server --listen stdio://')
 $start.UseShellExecute=$false; $start.CreateNoWindow=$true
 $start.RedirectStandardInput=$true; $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true
-$start.Environment['CODEX_HOME']=$testHome
-$start.Environment.Remove('OPENAI_API_KEY') | Out-Null
-$start.Environment.Remove('CODEX_API_KEY') | Out-Null
+$start.EnvironmentVariables['CODEX_HOME']=$testHome
+$start.EnvironmentVariables.Remove('OPENAI_API_KEY') | Out-Null
+$start.EnvironmentVariables.Remove('CODEX_API_KEY') | Out-Null
 $backend = [Diagnostics.Process]::Start($start)
 $kernelPid = $null
 try {

@@ -2,6 +2,30 @@
 
 // Rules: IP/port/domain/process matching and the rule-management API.
 
+BOOL pb_protected_image(const char *image)
+{
+    if (!image[0]) return FALSE;
+    BOOL matched = FALSE;
+    AcquireSRWLockShared(&g_rules_lock);
+    for (PROCESS_RULE *rule = rules_list; rule; rule = rule->next) {
+        if (rule->enabled && rule->action != RULE_ACTION_DIRECT &&
+            match_process_list(rule->process_name, image)) {
+            matched = TRUE;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_rules_lock);
+    return matched;
+}
+
+// Never infer permission from an incomplete lookup for a protected socket.
+// The network handle also sees unrelated system traffic, so use independent
+// socket-layer evidence to scope denial when the owner table is unavailable.
+static RuleAction unresolved_owner(UINT16 port, BOOL udp, BOOL ipv6)
+{
+    return pb_socket_protected(port, udp, ipv6) ? RULE_ACTION_BLOCK : RULE_ACTION_DIRECT;
+}
+
 BOOL is_ipv6_multicast_or_linklocal(const UINT8 ip6[16])
 {
     // Multicast: FF00::/8  (IPv6 has no broadcast; multicast replaces it)
@@ -24,19 +48,25 @@ RuleAction check_process_rule_v6(const UINT8 src_ip6[16], UINT16 src_port, const
     char process_name[MAX_PROCESS_NAME];
 
     pid = is_udp ? get_process_id_from_udp_connection_v6(src_ip6, src_port)
-                 : get_process_id_from_connection_v6(src_ip6, src_port);
+                 : get_process_id_from_connection_v6(src_ip6, src_port, dest_ip6, dest_port);
     for (int attempt = 0; pid == 0 && !is_udp && attempt < 3; ++attempt) {
         Sleep(1);
-        pid = get_process_id_from_connection_v6(src_ip6, src_port);
+        pid = get_process_id_from_connection_v6(src_ip6, src_port, dest_ip6, dest_port);
     }
     if (out_pid) *out_pid = pid;
-    if (pid == 0) return RULE_ACTION_DIRECT;
-    if (pid == g_current_process_id) return RULE_ACTION_DIRECT;
-    if (!get_process_name_from_pid(pid, process_name, sizeof(process_name)))
-        return RULE_ACTION_DIRECT;
+    BOOL deny = FALSE;
+    if (!pb_identify(pid, process_name, sizeof(process_name), &deny)) {
+        if (out_pid) *out_pid = 0;
+        if (deny) return RULE_ACTION_BLOCK;
+        return unresolved_owner(src_port, is_udp, TRUE);
+    }
 
+    if (!process_name[0]) return unresolved_owner(src_port, is_udp, TRUE);
     UINT32 proxy_config_id = 0;
     RuleAction action = match_rule_v6(process_name, dest_ip6, dest_port, is_udp, &proxy_config_id);
+    if (action == RULE_ACTION_DIRECT &&
+        (pb_protected_image(process_name) || pb_socket_protected(src_port, is_udp, TRUE)))
+        return RULE_ACTION_BLOCK;
 
     if (action == RULE_ACTION_PROXY)
     {
@@ -720,31 +750,28 @@ RuleAction check_process_rule(UINT32 src_ip, UINT16 src_port, UINT32 dest_ip, UI
     DWORD pid;
     char process_name[MAX_PROCESS_NAME];
 
-    pid = is_udp ? get_process_id_from_udp_connection(src_ip, src_port) : get_process_id_from_connection(src_ip, src_port);
+    pid = is_udp ? get_process_id_from_udp_connection(src_ip, src_port) : get_process_id_from_connection(src_ip, src_port, dest_ip, dest_port);
     for (int attempt = 0; pid == 0 && !is_udp && attempt < 3; ++attempt) {
         Sleep(1);
-        pid = get_process_id_from_connection(src_ip, src_port);
+        pid = get_process_id_from_connection(src_ip, src_port, dest_ip, dest_port);
     }
-    if (pid == 0 && is_udp)
-        pid = get_process_id_from_connection(src_ip, src_port);
-
-        // this may cause issues - need to find alternative
     if (out_pid != NULL)
         *out_pid = pid;
 
-    if (pid == 0)
-        return RULE_ACTION_DIRECT;
-
-    // Auto-exclude: Always bypass the process that loaded this DLL (prevents loops)
-    if (pid == g_current_process_id)
-        return RULE_ACTION_DIRECT;
-
-    if (!get_process_name_from_pid(pid, process_name, sizeof(process_name)))
-        return RULE_ACTION_DIRECT;
+    BOOL deny = FALSE;
+    if (!pb_identify(pid, process_name, sizeof(process_name), &deny)) {
+        if (out_pid) *out_pid = 0;
+        if (deny) return RULE_ACTION_BLOCK;
+        return unresolved_owner(src_port, is_udp, FALSE);
+    }
 
     // Use unified rule matching function
+    if (!process_name[0]) return unresolved_owner(src_port, is_udp, FALSE);
     UINT32 proxy_config_id = 0;
     RuleAction action = match_rule(process_name, dest_ip, dest_port, is_udp, &proxy_config_id);
+    if (action == RULE_ACTION_DIRECT &&
+        (pb_protected_image(process_name) || pb_socket_protected(src_port, is_udp, FALSE)))
+        return RULE_ACTION_BLOCK;
 
     // Additional checks for proxy configuration
     if (action == RULE_ACTION_PROXY)

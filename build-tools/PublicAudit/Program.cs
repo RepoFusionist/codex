@@ -14,6 +14,17 @@ foreach (var name in new[] { "subscription.json", "subscription-cache.json", "vp
     using var document = PrivateStore.Read(name);
     if (document is not null) Collect(document.RootElement);
 }
+// Scan only the secret from settings. Generic mode names and resolver
+// addresses are not private fingerprints.
+using (var settings = PrivateStore.Read("settings.json"))
+{
+    if (settings is not null && settings.RootElement.TryGetProperty("proxy_password", out var key)
+        && key.ValueKind == JsonValueKind.String && key.GetString() is { Length: 64 } password)
+    {
+        markers.Add(password);
+        markers.Add(Convert.ToBase64String(Encoding.UTF8.GetBytes("codex:" + password)));
+    }
+}
 // Also reject personal build paths in shipped code and materials.
 markers.Add(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
 var patterns = markers.SelectMany(value => new[] { Encoding.UTF8.GetBytes(value), Encoding.Unicode.GetBytes(value) }).ToArray();

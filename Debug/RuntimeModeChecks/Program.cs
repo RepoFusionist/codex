@@ -7,6 +7,26 @@ const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFl
 object? Call(string method, params object?[] args) => installer.GetMethod(method, flags)!.Invoke(null, args);
 int passed = 0;
 void Check(bool ok, string name) { if (!ok) throw new Exception(name); Console.WriteLine("PASS " + name); passed++; }
+const string selectedDesktop = @"C:\WindowsApps\OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+const string stagedDesktop = @"C:\WindowsApps\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+JsonElement ReadyFor(string? desktop) => JsonSerializer.SerializeToElement(new { desktop_executable = desktop });
+Call("VerifyReadyDesktop", ReadyFor(selectedDesktop.ToUpperInvariant()), selectedDesktop);
+Check(true, "service bound to selected desktop (case insensitive)");
+foreach (var ready in new[] { ReadyFor(stagedDesktop), ReadyFor(null), JsonSerializer.SerializeToElement(new { }) })
+{
+    try { Call("VerifyReadyDesktop", ready, selectedDesktop); throw new Exception("invalid service desktop accepted"); }
+    catch (TargetInvocationException e) when (e.InnerException is IOException) { Check(true, "reject staged or missing service desktop"); }
+}
+var locator = assembly.GetType("CodexProxySetup.DesktopLocator", true)!;
+string ResolveDesktop(string saved) => (string)locator.GetMethod("ResolveForInstall", flags)!.Invoke(null, new object[] { saved })!;
+Check(ResolveDesktop(@"Z:\manual\ChatGPT.exe") == @"Z:\manual\ChatGPT.exe", "preserve manual desktop selection");
+var registered = ((IEnumerable<string>)locator.GetMethod("RegisteredPackageExecutables", flags)!.Invoke(null, null)!).Where(File.Exists).ToList();
+if (registered.Count == 1)
+{
+    var stale = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps",
+        "OpenAI.Codex_99.9999.0.0_x64__2p2nqsd0c76g0", "app", "ChatGPT.exe");
+    Check(ResolveDesktop(stale).Equals(registered[0], StringComparison.OrdinalIgnoreCase), "prefer user registration over cached MSIX version");
+}
 Check((string)Call("Normalize", "service")! == "service" && (string)Call("Normalize", "desktop")! == "desktop", "both installation modes");
 Check((string)Call("ModeWithoutService", null, false)! == "service" && (string)Call("ModeWithoutService", null, true)! == "desktop" &&
     (string)Call("ModeWithoutService", "service", true)! == "service" && (string)Call("ModeWithoutService", "desktop", true)! == "desktop", "fresh default and preserve legacy mode on upgrade");
@@ -53,7 +73,9 @@ try
     var original = File.ReadAllBytes(settingsPath);
     var saved = (Dictionary<string, byte[]?>)Call("Snapshot")!;
     Call("SetEnabled", true, "subscription");
-    using (var doc = JsonDocument.Parse(File.ReadAllBytes(settingsPath)))
+    JsonDocument ReadSettings() => (JsonDocument)store.GetMethod("Read", flags)!.Invoke(null, new object[] { "settings.json" })!;
+    Check(!File.ReadAllText(settingsPath).Contains("fixture-only"), "settings protect the local proxy secret");
+    using (var doc = ReadSettings())
     {
         var s = doc.RootElement;
         Check(s.GetProperty("enabled").GetBoolean() && s.GetProperty("mode").GetString() == "subscription", "update enabled and node mode");
@@ -87,7 +109,7 @@ try
         catch (TargetInvocationException e) when (e.InnerException is System.Text.Json.JsonException or InvalidOperationException) { }
         Check(File.ReadAllText(settingsPath) == damaged, "enable preserves damaged settings for inspection");
         Call("SetEnabled", false, null);
-        using var disabled = JsonDocument.Parse(File.ReadAllBytes(settingsPath));
+        using var disabled = ReadSettings();
         Check(!disabled.RootElement.GetProperty("enabled").GetBoolean() &&
             Directory.EnumerateFiles(Path.GetDirectoryName(settingsPath)!, "settings.invalid-*.bak").Any(path => File.ReadAllText(path) == damaged),
             "disable backs up damaged settings and writes a disabled state");

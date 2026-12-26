@@ -193,6 +193,15 @@ impl ExecServerCommand {
     ) -> anyhow::Result<()> {
         let strict_config = self.strict_config;
         self.validate_remote_transport()?;
+        // Shared by the subcommand and the standalone executable. A second
+        // acquisition reuses the CLI lease and keeps it alive through shutdown.
+        let proxy_guard = match codex_dedicated_proxy::user_codex_home() {
+            Some(home) => codex_dedicated_proxy::start_service_if_enabled(&home).await?,
+            None if codex_dedicated_proxy::custom_distribution() => {
+                anyhow::bail!("cannot locate the executor proxy configuration");
+            }
+            None => None,
+        };
         let enable_cloud_config = self.should_load_cloud_config();
         let websocket_auth = self.websocket_auth.try_into_settings()?;
         if websocket_auth.config.is_some() && (self.remote.is_some() || self.command.is_some()) {
@@ -383,7 +392,7 @@ impl ExecServerCommand {
                 /*stdin_auth*/ None,
             )
             .await;
-            let config = if strict_config {
+            let config = if strict_config || proxy_guard.is_some() {
                 Some(config_result?)
             } else {
                 config_result.ok()

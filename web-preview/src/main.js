@@ -335,7 +335,7 @@ function renderMain() {
     <div class="installation-options"><md-outlined-select id="installation-mode" label="代理启动方式" menu-positioning="fixed">
       ${option('service', '1. 安装 Windows 后台服务（推荐）', state.settings.installationMode === 'service')}
       ${option('desktop', '2. 不安装服务，由桌面启动转发', state.settings.installationMode === 'desktop')}
-      </md-outlined-select><p class="supporting">服务模式在桌面启动前就准备好；不安装服务时，每次启动需要允许管理员授权。保存前请先完全退出桌面。</p></div>
+      </md-outlined-select><p class="supporting">服务模式开启出站保护。服务停止后，已登记的桌面和专用 CLI 将阻止外连，停用代理或卸载可解除保护。不安装服务时，每次启动需管理员授权，转发退出后无持续保护。保存前请完全退出桌面。</p></div>
     <div class="bottom-actions"><md-filled-button data-action="save-profile">${ico('add', 'icon')}保存并配置</md-filled-button>
       <md-filled-button data-action="disable-proxy">${ico('power_settings_new', 'icon')}停用代理并恢复官方版</md-filled-button></div>
   </div></main>`;

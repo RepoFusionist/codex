@@ -205,7 +205,7 @@ pub fn build_provider(
         });
     OtelProvider::try_new_for_process(&OtelSettings {
         headers_helper,
-        http_client_factory: config.http_client_factory().without_dedicated_proxy(),
+        http_client_factory: config.http_client_factory(),
         service_name: service_name.to_string(),
         service_version: service_version.to_string(),
         environment: config.otel.environment.to_string(),

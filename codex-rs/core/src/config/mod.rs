@@ -2003,6 +2003,8 @@ impl Config {
         }
         if let Some(endpoint) = codex_dedicated_proxy::active_proxy_url() {
             factory = factory.with_dedicated_proxy(endpoint);
+        } else if codex_dedicated_proxy::custom_distribution() {
+            factory = factory.with_unavailable_dedicated_proxy();
         }
         if !self.respect_system_proxy && self.features.enabled(Feature::SystemProxyFallback) {
             factory = factory.with_system_proxy_fallback();
@@ -3396,6 +3398,8 @@ pub fn resolve_bootstrap_http_client_factory(
     let mut factory = HttpClientFactory::new(outbound_proxy_policy);
     if let Some(endpoint) = codex_dedicated_proxy::active_proxy_url() {
         factory = factory.with_dedicated_proxy(endpoint);
+    } else if codex_dedicated_proxy::custom_distribution() {
+        factory = factory.with_unavailable_dedicated_proxy();
     }
     if outbound_proxy_policy == OutboundProxyPolicy::ReqwestDefault
         && features.enabled(Feature::SystemProxyFallback)
